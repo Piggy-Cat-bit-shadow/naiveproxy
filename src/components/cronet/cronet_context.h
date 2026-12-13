@@ -52,6 +52,7 @@ class FileNetLogObserver;
 
 namespace cronet {
 class CronetPrefsManager;
+class NaivePreambleManager;
 class TestUtil;
 
 struct URLRequestContextConfig;
@@ -393,6 +394,8 @@ class CronetContext {
     // Shorthand for the default context (needed by
     // components/cronet/android/test/cronet_test_util.cc).
     raw_ptr<net::URLRequestContext> default_context_;
+
+    std::unique_ptr<NaivePreambleManager> naive_preamble_manager_;
 
     bool is_default_context_initialized_;
 

@@ -12,7 +12,9 @@
 #include <string>
 #include <vector>
 
+#if BUILDFLAG(IS_ANDROID)
 #include "base/android/device_info.h"
+#endif
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
 #include "base/feature_list.h"
@@ -43,9 +45,6 @@
 #include "base/mac/mac_util.h"
 #endif
 
-#if BUILDFLAG(IS_IOS)
-#include "ui/base/device_form_factor.h"
-#endif
 
 #if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_MAC)
 #include <sys/utsname.h>
@@ -99,6 +98,13 @@ const std::string UserAgentMetadata::SerializeBrandMajorVersionList() {
 namespace embedder_support {
 
 namespace {
+
+#if BUILDFLAG(IS_IOS)
+bool IsIosTablet() {
+  return base::StartsWith(base::SysInfo::HardwareModelName(), "iPad",
+                          base::CompareCase::INSENSITIVE_ASCII);
+}
+#endif
 
 #if BUILDFLAG(IS_WIN)
 
@@ -331,9 +337,7 @@ std::string GetUserAgentPlatform() {
 #elif BUILDFLAG(IS_FUCHSIA)
   return "";
 #elif BUILDFLAG(IS_IOS)
-  return ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET
-             ? "iPad; "
-             : "iPhone; ";
+  return IsIosTablet() ? "iPad; " : "iPhone; ";
 #else
 #error Unsupported platform
 #endif
@@ -364,7 +368,7 @@ std::string GetUnifiedPlatform() {
 #elif BUILDFLAG(IS_LINUX)
   return "X11; Linux x86_64";
 #elif BUILDFLAG(IS_IOS)
-  if (ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET) {
+  if (IsIosTablet()) {
     return "iPad; CPU iPad OS 14_0 like Mac OS X";
   }
   return "iPhone; CPU iPhone OS 14_0 like Mac OS X";
@@ -381,9 +385,7 @@ std::string BuildCpuInfo() {
 #if BUILDFLAG(IS_MAC)
   cpuinfo = "Intel";
 #elif BUILDFLAG(IS_IOS)
-  cpuinfo = ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET
-                ? "iPad"
-                : "iPhone";
+  cpuinfo = IsIosTablet() ? "iPad" : "iPhone";
 #elif BUILDFLAG(IS_WIN)
   base::win::OSInfo* os_info = base::win::OSInfo::GetInstance();
   if (os_info->IsWowX86OnAMD64()) {

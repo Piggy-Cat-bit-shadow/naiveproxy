@@ -5,40 +5,78 @@
 #ifndef NET_TOOLS_NAIVE_PREAMBLE_GETTER_H_
 #define NET_TOOLS_NAIVE_PREAMBLE_GETTER_H_
 
+#include <cstddef>
 #include <memory>
-#include <optional>
 #include <string>
-#include <string_view>
 #include <vector>
 
+#include "base/functional/callback.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
-#include "base/time/time.h"
 #include "net/base/completion_once_callback.h"
-#include "net/base/completion_repeating_callback.h"
+#include "net/base/net_errors.h"
+#include "net/base/request_priority.h"
 #include "net/filter/source_stream.h"
-#include "net/socket/client_socket_handle.h"
-#include "net/tools/naive/naive_padding_socket.h"
-#include "net/tools/naive/naive_protocol.h"
-#include "net/tools/naive/naive_proxy_delegate.h"
+#include "net/http/http_request_headers.h"
+#include "net/http/http_response_headers.h"
 #include "url/gurl.h"
+#include "url/scheme_host_port.h"
 
 namespace net {
 
-class ClientSocketHandle;
-class HttpNetworkSession;
 class IOBuffer;
-class NetLogWithSource;
-class ProxyInfo;
-struct SSLConfig;
-class NetworkAnonymizationKey;
 
 class PreambleGetter {
  public:
-  PreambleGetter(const ProxyInfo& proxy_info,
-                 HttpNetworkSession* session,
-                 const NetworkAnonymizationKey& network_anonymization_key,
-                 const NetLogWithSource& net_log);
+  struct RequestInfo {
+    RequestInfo();
+    ~RequestInfo();
+    RequestInfo(const RequestInfo&);
+    RequestInfo& operator=(const RequestInfo&);
+    RequestInfo(RequestInfo&&);
+    RequestInfo& operator=(RequestInfo&&);
+
+    size_t index = 0;
+    GURL url;
+    std::string method;
+    std::string path;
+    RequestPriority priority = LOWEST;
+    HttpRequestHeaders headers;
+  };
+
+  class Transport {
+   public:
+    struct Result {
+      Result();
+      Result(int net_error,
+             scoped_refptr<HttpResponseHeaders> response_headers,
+             std::unique_ptr<SourceStream> body_stream);
+      Result(Result&&);
+      Result& operator=(Result&&);
+      ~Result();
+
+      int net_error = OK;
+      scoped_refptr<HttpResponseHeaders> response_headers;
+      std::unique_ptr<SourceStream> body_stream;
+    };
+
+    using StartCallback = base::OnceCallback<void(Result)>;
+
+    class Request {
+     public:
+      virtual ~Request() = default;
+    };
+
+    virtual ~Transport() = default;
+
+    virtual int Start(const RequestInfo& info,
+                      std::unique_ptr<Request>* out_request,
+                      Result* out_result,
+                      StartCallback callback) = 0;
+  };
+
+  PreambleGetter(const url::SchemeHostPort& origin,
+                 std::unique_ptr<Transport> transport);
   ~PreambleGetter();
   PreambleGetter(const PreambleGetter&) = delete;
   PreambleGetter& operator=(const PreambleGetter&) = delete;
@@ -56,8 +94,6 @@ class PreambleGetter {
     STATE_NONE,
   };
 
-  class PreambleGetterSourceStream;
-
   struct Request {
     Request();
     ~Request();
@@ -65,32 +101,31 @@ class PreambleGetter {
     std::string path;
     std::string ext;
     State next_state = STATE_NONE;
-    std::unique_ptr<ClientSocketHandle> server_socket_handle =
-        std::make_unique<ClientSocketHandle>();
+    bool log_url = true;
+    std::unique_ptr<Transport::Request> transport_request;
+    Transport::Result start_result;
     std::unique_ptr<SourceStream> upstream;
     scoped_refptr<IOBuffer> read_buffer;
     std::string last_content;
     CompletionOnceCallback callback;
   };
 
+  void OnStartComplete(size_t preamble_index, Transport::Result result);
   void OnIOComplete(size_t preamble_index, int result);
   int DoLoop(size_t preamble_index, int last_io_result);
   int DoConnectServerComplete(size_t preamble_index, int result);
   void DoCallback(size_t preamble_index, int result);
   int DoRead(size_t preamble_index);
   int DoReadComplete(size_t preamble_index, int result);
-  NaiveProxyDelegate* naive_proxy_delegate() const;
+  void ResetRequest(Request& req);
 
   void AddRootHeaders(HttpRequestHeaders& headers);
   void AddHeaders(const std::string& path,
                   const std::string& ext,
                   HttpRequestHeaders& headers);
 
-  const ProxyInfo& proxy_info_;
-  const ProxyServer* proxy_server_;
-  HttpNetworkSession* session_;
-  const NetworkAnonymizationKey& network_anonymization_key_;
-  const NetLogWithSource& net_log_;
+  url::SchemeHostPort origin_;
+  std::unique_ptr<Transport> transport_;
 
   std::vector<std::unique_ptr<Request>> requests_;
   GURL root_;

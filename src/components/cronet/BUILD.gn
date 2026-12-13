@@ -34,6 +34,19 @@ proto_library("request_context_config_proto") {
   sources = [ "proto/request_context_config.proto" ]
 }
 
+source_set("naive_preamble") {
+  sources = [
+    "naive_preamble_manager.cc",
+    "naive_preamble_manager.h",
+  ]
+  deps = [
+    "//base",
+    "//net",
+    "//net:naive_preamble",
+    "//url",
+  ]
+}
+
 # Cronet common implementation.
 source_set("cronet_common") {
   sources = [
@@ -57,6 +70,7 @@ source_set("cronet_common") {
     ":cronet_buildflags",
     ":cronet_version_header",
     ":metrics_util",
+    ":naive_preamble",
     ":request_context_config_proto",
     "//base",
     "//components/prefs",

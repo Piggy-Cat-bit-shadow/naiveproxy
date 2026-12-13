@@ -12,6 +12,7 @@
 
 #include "base/memory/weak_ptr.h"
 #include "base/time/time.h"
+#include "base/timer/timer.h"
 #include "net/base/completion_repeating_callback.h"
 #include "net/base/network_isolation_key.h"
 #include "net/log/net_log_with_source.h"

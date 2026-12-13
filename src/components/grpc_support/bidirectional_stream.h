@@ -12,6 +12,7 @@
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/synchronization/lock.h"
+#include "components/cronet/naive_preamble_manager.h"
 #include "net/http/bidirectional_stream.h"
 #include "net/third_party/quiche/src/quiche/common/http/http_header_block.h"
 #include "net/url_request/url_request_context_getter.h"
@@ -193,6 +194,12 @@ class BidirectionalStream : public net::BidirectionalStream::Delegate {
 
   void StartOnNetworkThread(
       std::unique_ptr<net::BidirectionalStreamRequestInfo> request_info);
+  void OnPreambleReady(
+      int result,
+      net::NetworkIsolationKey network_isolation_key,
+      net::NetworkAnonymizationKey network_anonymization_key);
+  void StartNetBidirectionalStream(
+      std::unique_ptr<net::BidirectionalStreamRequestInfo> request_info);
   void ReadDataOnNetworkThread(scoped_refptr<net::WrappedIOBuffer> read_buffer,
                                int buffer_size);
   void WriteDataOnNetworkThread(scoped_refptr<net::WrappedIOBuffer> read_buffer,
@@ -237,6 +244,9 @@ class BidirectionalStream : public net::BidirectionalStream::Delegate {
   // Write data that is sending.
   std::unique_ptr<WriteBuffers> sending_write_data_;
 
+  std::unique_ptr<cronet::NaivePreambleManager::AcquireHandle>
+      pending_preamble_;
+  std::unique_ptr<net::BidirectionalStreamRequestInfo> pending_request_info_;
   std::unique_ptr<net::BidirectionalStream> bidi_stream_;
   raw_ptr<Delegate> delegate_;
 

@@ -13,6 +13,7 @@ source_set("grpc_support") {
   deps = [
     ":headers",
     "//base",
+    "//components/cronet:naive_preamble",
     "//net",
     "//url",
   ]

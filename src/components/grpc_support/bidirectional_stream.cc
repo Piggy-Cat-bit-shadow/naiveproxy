@@ -33,6 +33,8 @@
 #include "net/url_request/url_request_context.h"
 #include "net/url_request/url_request_context_getter.h"
 #include "url/gurl.h"
+#include "url/scheme_host_port.h"
+#include "url/url_constants.h"
 
 namespace grpc_support {
 
@@ -266,14 +268,20 @@ void BidirectionalStream::OnTrailersReceived(
 
 void BidirectionalStream::OnFailed(int error) {
   DCHECK(IsOnNetworkThread());
-  if (!bidi_stream_ && read_state_ != NOT_STARTED)
+  if (read_state_ == ERR || read_state_ == CANCELED ||
+      read_state_ == SUCCESS) {
     return;
+  }
   read_state_ = write_state_ = ERR;
+  pending_preamble_.reset();
+  pending_request_info_.reset();
   weak_factory_.InvalidateWeakPtrs();
-  // Delete underlying |bidi_stream_| asynchronously as it may still be used.
-  PostToNetworkThread(
-      FROM_HERE, base::BindOnce(&base::DeletePointer<net::BidirectionalStream>,
-                                bidi_stream_.release()));
+  if (bidi_stream_) {
+    // Delete underlying |bidi_stream_| asynchronously as it may still be used.
+    PostToNetworkThread(
+        FROM_HERE, base::BindOnce(&base::DeletePointer<net::BidirectionalStream>,
+                                  bidi_stream_.release()));
+  }
   delegate_->OnFailed(error);
 }
 
@@ -287,12 +295,82 @@ void BidirectionalStream::StartOnNetworkThread(
   request_info->extra_headers.SetHeaderIfMissing(
       net::HttpRequestHeaders::kUserAgent,
       request_context->http_user_agent_settings()->GetUserAgent());
+  DCHECK(read_state_ == NOT_STARTED && write_state_ == NOT_STARTED);
+  read_state_ = write_state_ = STARTED;
+
+  if (request_info->method == "CONNECT" &&
+      request_info->url.SchemeIs(url::kHttpsScheme)) {
+    if (auto* preamble_manager =
+            cronet::NaivePreambleManager::FromURLRequestContext(
+                request_context)) {
+      std::string isolation_key;
+      if (auto network_isolation_key_header =
+              request_info->extra_headers.GetHeader(
+                  "-network-isolation-key")) {
+        isolation_key = *network_isolation_key_header;
+        request_info->extra_headers.RemoveHeader("-network-isolation-key");
+      }
+      if (auto force_quic_header =
+              request_info->extra_headers.GetHeader("-force-quic")) {
+        request_info->force_quic = (*force_quic_header == "true");
+        request_info->extra_headers.RemoveHeader("-force-quic");
+      }
+      cronet::NaivePreambleManager::SlotKey slot_key;
+      slot_key.origin = url::SchemeHostPort(request_info->url);
+      slot_key.isolation_key = std::move(isolation_key);
+      slot_key.force_quic = request_info->force_quic;
+      slot_key.socket_tag = request_info->socket_tag;
+
+      int rv = preamble_manager->Acquire(
+          slot_key, &request_info->network_isolation_key,
+          &request_info->network_anonymization_key, &pending_preamble_,
+          base::BindOnce(&BidirectionalStream::OnPreambleReady, weak_this_));
+      if (rv == net::ERR_IO_PENDING) {
+        pending_request_info_ = std::move(request_info);
+        return;
+      }
+      if (rv != net::OK) {
+        OnFailed(rv);
+        return;
+      }
+    }
+  }
+
+  StartNetBidirectionalStream(std::move(request_info));
+}
+
+void BidirectionalStream::OnPreambleReady(
+    int result,
+    net::NetworkIsolationKey network_isolation_key,
+    net::NetworkAnonymizationKey network_anonymization_key) {
+  DCHECK(IsOnNetworkThread());
+  pending_preamble_.reset();
+  if (read_state_ != STARTED) {
+    pending_request_info_.reset();
+    return;
+  }
+  if (result != net::OK) {
+    pending_request_info_.reset();
+    OnFailed(result);
+    return;
+  }
+  pending_request_info_->network_isolation_key =
+      std::move(network_isolation_key);
+  pending_request_info_->network_anonymization_key =
+      std::move(network_anonymization_key);
+  StartNetBidirectionalStream(std::move(pending_request_info_));
+}
+
+void BidirectionalStream::StartNetBidirectionalStream(
+    std::unique_ptr<net::BidirectionalStreamRequestInfo> request_info) {
+  DCHECK(IsOnNetworkThread());
+  DCHECK(!bidi_stream_);
+  net::URLRequestContext* request_context =
+      request_context_getter_->GetURLRequestContext();
   bidi_stream_ = std::make_unique<net::BidirectionalStream>(
       std::move(request_info),
       request_context->http_transaction_factory()->GetSession(),
       !delay_headers_until_flush_, this);
-  DCHECK(read_state_ == NOT_STARTED && write_state_ == NOT_STARTED);
-  read_state_ = write_state_ = STARTED;
 }
 
 void BidirectionalStream::ReadDataOnNetworkThread(
@@ -381,9 +459,11 @@ void BidirectionalStream::SendFlushingWriteData() {
 
 void BidirectionalStream::CancelOnNetworkThread() {
   DCHECK(IsOnNetworkThread());
-  if (!bidi_stream_)
+  if (!bidi_stream_ && !pending_preamble_)
     return;
   read_state_ = write_state_ = CANCELED;
+  pending_preamble_.reset();
+  pending_request_info_.reset();
   bidi_stream_.reset();
   weak_factory_.InvalidateWeakPtrs();
   delegate_->OnCanceled();

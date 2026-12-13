@@ -2064,6 +2064,20 @@ static_library("preload_decoder") {
   deps = [ "//base" ]
 }
 
+source_set("naive_preamble") {
+  sources = [
+    "tools/naive/preamble_getter.cc",
+    "tools/naive/preamble_getter.h",
+  ]
+
+  deps = [
+    ":net",
+    "//base",
+    "//components/embedder_support:user_agent",
+    "//url",
+  ]
+}
+
 executable("naive") {
   sources = [
     "tools/naive/http_proxy_server_socket.cc",
@@ -2091,16 +2105,14 @@ executable("naive") {
     "tools/naive/redirect_resolver.h",
     "tools/naive/socks5_server_socket.cc",
     "tools/naive/socks5_server_socket.h",
-    "tools/naive/preamble_getter.cc",
-    "tools/naive/preamble_getter.h",
   ]
 
   deps = [
+    ":naive_preamble",
     ":net",
     "//base",
     "//build/win:default_exe_manifest",
     "//components/version_info:version_info",
-    "//components/embedder_support:user_agent",
     "//url",
   ]
 
