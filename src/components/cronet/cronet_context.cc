@@ -36,6 +36,7 @@
 #include "build/build_config.h"
 #include "components/cronet/cronet_global_state.h"
 #include "components/cronet/cronet_prefs_manager.h"
+#include "components/cronet/naive_preamble_manager.h"
 #include "components/cronet/host_cache_persistence_manager.h"
 #include "components/cronet/url_request_context_config.h"
 #include "net/base/completion_once_callback.h"
@@ -262,6 +263,13 @@ CronetContext::NetworkTasks::~NetworkTasks() {
   DCHECK_CALLED_ON_VALID_THREAD(network_thread_checker_);
   callback_->OnDestroyNetworkThread();
 
+  if (naive_preamble_manager_) {
+    if (default_context_) {
+      NaivePreambleManager::DetachFromURLRequestContext(default_context_.get());
+    }
+    naive_preamble_manager_.reset();
+  }
+
   if (cronet_prefs_manager_)
     cronet_prefs_manager_->PrepareForShutdown();
 
@@ -442,6 +450,19 @@ CronetContext::NetworkTasks::BuildDefaultURLRequestContext(
   }
 
   SetSharedURLRequestContextConfig(context.get());
+  if (context_config_->naive_preamble_enabled) {
+    if (net::HttpTransactionFactory* transaction_factory =
+            context->http_transaction_factory()) {
+      if (net::HttpNetworkSession* session =
+              transaction_factory->GetSession()) {
+        naive_preamble_manager_ = std::make_unique<NaivePreambleManager>(
+            session, context_config_->naive_preamble_tunnel_timeout,
+            context_config_->naive_preamble_request_timeout);
+        NaivePreambleManager::AttachToURLRequestContext(
+            context.get(), naive_preamble_manager_.get());
+      }
+    }
+  }
   return context;
 }
 
@@ -585,6 +606,9 @@ net::URLRequestContext* CronetContext::NetworkTasks::GetURLRequestContext(
 
 void CronetContext::NetworkTasks::CloseAllConnections() {
   DCHECK_CALLED_ON_VALID_THREAD(network_thread_checker_);
+  if (naive_preamble_manager_) {
+    naive_preamble_manager_->Reset(net::ERR_ABORTED);
+  }
   // Closing a session can synchronously run request callbacks. Those callbacks
   // may erase a disconnected network-bound context, so don't retain map
   // iterators across CloseAllConnections().

@@ -201,9 +201,9 @@ void NaiveProxyDelegate::SetPreambleRequestHeaders(
   headers[preamble_index] = header;
 }
 
-const HttpResponseHeaders* NaiveProxyDelegate::GetPreambleResponseHeaders(
-    const ProxyServer& proxy_server,
-    size_t preamble_index) const {
+scoped_refptr<HttpResponseHeaders>
+NaiveProxyDelegate::GetPreambleResponseHeaders(const ProxyServer& proxy_server,
+                                               size_t preamble_index) const {
   const auto it = preamble_response_headers_by_server_.find(proxy_server);
   if (it == preamble_response_headers_by_server_.end()) {
     return nullptr;
@@ -212,7 +212,7 @@ const HttpResponseHeaders* NaiveProxyDelegate::GetPreambleResponseHeaders(
   if (preamble_index >= headers.size()) {
     return nullptr;
   }
-  return headers[preamble_index].get();
+  return headers[preamble_index];
 }
 
 }  // namespace net

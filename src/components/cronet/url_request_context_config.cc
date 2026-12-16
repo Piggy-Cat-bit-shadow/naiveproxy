@@ -235,6 +235,10 @@ const char kSpdyGoAwayOnIpChange[] = "spdy_go_away_on_ip_change";
 
 const char kHTTP2Options[] = "HTTP2Options";
 const char kSocketPoolOptions[] = "SocketPoolOptions";
+const char kNaivePreambleFieldTrialName[] = "NaivePreamble";
+const char kNaivePreambleEnable[] = "enable";
+const char kNaivePreambleTunnelTimeoutMs[] = "tunnel_timeout_ms";
+const char kNaivePreambleTimeoutMs[] = "preamble_timeout_ms";
 
 // Whether the connection status of all bidirectional streams (created through
 // the Cronet engine) should be monitored.
@@ -448,6 +452,33 @@ void URLRequestContextConfig::SetContextConfigExperimentalOptions() {
       bidi_stream_detect_broken_connection = heartbeat_interval_secs > 0;
       experimental_options.Remove(kBidiStreamDetectBrokenConnection);
     }
+  }
+
+  const base::Value* naive_preamble_value =
+      experimental_options.Find(kNaivePreambleFieldTrialName);
+  if (naive_preamble_value) {
+    if (!naive_preamble_value->is_dict()) {
+      LOG(ERROR) << "\"" << kNaivePreambleFieldTrialName
+                 << "\" config params \"" << *naive_preamble_value
+                 << "\" is not a dictionary value";
+      effective_experimental_options.Remove(kNaivePreambleFieldTrialName);
+    } else {
+      const base::DictValue& args = naive_preamble_value->GetDict();
+      naive_preamble_enabled =
+          args.FindBool(kNaivePreambleEnable).value_or(false);
+      if (std::optional<int> tunnel_timeout_ms =
+              args.FindInt(kNaivePreambleTunnelTimeoutMs);
+          tunnel_timeout_ms.has_value() && *tunnel_timeout_ms > 0) {
+        naive_preamble_tunnel_timeout = base::Milliseconds(*tunnel_timeout_ms);
+      }
+      if (std::optional<int> preamble_timeout_ms =
+              args.FindInt(kNaivePreambleTimeoutMs);
+          preamble_timeout_ms.has_value() && *preamble_timeout_ms > 0) {
+        naive_preamble_request_timeout =
+            base::Milliseconds(*preamble_timeout_ms);
+      }
+    }
+    experimental_options.Remove(kNaivePreambleFieldTrialName);
   }
 }
 

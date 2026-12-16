@@ -16,6 +16,7 @@
 #include <string>
 
 #include "base/memory/raw_ptr.h"
+#include "base/supports_user_data.h"
 #include "base/threading/thread_checker.h"
 #include "base/types/pass_key.h"
 #include "build/build_config.h"
@@ -74,14 +75,14 @@ class SessionStore;
 // instances. May only be created by URLRequestContextBuilder.
 // Owns most of its member variables, except a few that may be shared
 // with other contexts.
-class NET_EXPORT URLRequestContext final {
+class NET_EXPORT URLRequestContext final : public base::SupportsUserData {
  public:
   // URLRequestContext must be created by URLRequestContextBuilder.
   explicit URLRequestContext(base::PassKey<URLRequestContextBuilder> pass_key);
   URLRequestContext(const URLRequestContext&) = delete;
   URLRequestContext& operator=(const URLRequestContext&) = delete;
 
-  ~URLRequestContext();
+  ~URLRequestContext() override;
 
   // May return nullptr if this context doesn't have an associated network
   // session.

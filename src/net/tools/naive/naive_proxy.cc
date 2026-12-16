@@ -11,25 +11,161 @@
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/logging.h"
+#include "base/memory/raw_ptr.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "net/base/load_flags.h"
 #include "net/base/net_errors.h"
+#include "net/base/privacy_mode.h"
+#include "net/filter/source_stream.h"
 #include "net/http/http_network_session.h"
 #include "net/proxy_resolution/configured_proxy_resolution_service.h"
 #include "net/proxy_resolution/proxy_config.h"
 #include "net/proxy_resolution/proxy_list.h"
+#include "net/socket/client_socket_handle.h"
 #include "net/socket/client_socket_pool_manager.h"
 #include "net/socket/server_socket.h"
 #include "net/socket/stream_socket.h"
 #include "net/tools/naive/http_proxy_server_socket.h"
 #include "net/tools/naive/naive_proxy_delegate.h"
 #include "net/tools/naive/socks5_server_socket.h"
+#include "url/scheme_host_port.h"
+#include "url/url_constants.h"
 
 namespace net {
 namespace {
 constexpr base::TimeDelta kIdleCheckPeriod = base::Minutes(1);
+
+class ProxyPreambleSourceStream : public SourceStream {
+ public:
+  explicit ProxyPreambleSourceStream(std::unique_ptr<ClientSocketHandle> handle)
+      : SourceStream(SourceStreamType::kNone), handle_(std::move(handle)) {}
+  ProxyPreambleSourceStream(const ProxyPreambleSourceStream&) = delete;
+  ProxyPreambleSourceStream& operator=(const ProxyPreambleSourceStream&) =
+      delete;
+  ~ProxyPreambleSourceStream() override = default;
+
+  int Read(IOBuffer* dest_buffer,
+           int buffer_size,
+           CompletionOnceCallback callback) override {
+    return handle_->socket()->Read(dest_buffer, buffer_size,
+                                   std::move(callback));
+  }
+
+  std::string Description() const override { return std::string(); }
+
+  bool MayHaveMoreBytes() const override { return true; }
+
+ private:
+  std::unique_ptr<ClientSocketHandle> handle_;
+};
+
+class ProxyPreambleTransport : public PreambleGetter::Transport {
+ public:
+  ProxyPreambleTransport(
+      const ProxyInfo& proxy_info,
+      HttpNetworkSession* session,
+      const NetworkAnonymizationKey& network_anonymization_key,
+      const NetLogWithSource& net_log)
+      : proxy_info_(proxy_info),
+        proxy_server_(&proxy_info_.proxy_chain().Last()),
+        session_(session),
+        network_anonymization_key_(network_anonymization_key),
+        net_log_(net_log) {
+    CHECK(!proxy_info_.proxy_chain().is_direct());
+    CHECK(proxy_server_->is_secure_http_like()) << *proxy_server_;
+  }
+  ProxyPreambleTransport(const ProxyPreambleTransport&) = delete;
+  ProxyPreambleTransport& operator=(const ProxyPreambleTransport&) = delete;
+  ~ProxyPreambleTransport() override = default;
+
+  int Start(const PreambleGetter::RequestInfo& info,
+            std::unique_ptr<Request>* out_request,
+            Result* out_result,
+            StartCallback callback) override {
+    url::SchemeHostPort endpoint("http", "preamble", info.index,
+                                 url::SchemeHostPort::ALREADY_CANONICALIZED);
+    CHECK(endpoint.IsValid());
+
+    HttpRequestHeaders headers = info.headers;
+    headers.SetHeader("_method", info.method);
+    headers.SetHeader("_path", info.path);
+    naive_proxy_delegate()->SetPreambleRequestHeaders(*proxy_server_,
+                                                      info.index, headers);
+
+    auto pending = std::make_unique<PendingRequest>(this, info.index,
+                                                    std::move(callback));
+    int rv = InitSocketHandleForHttpRequest(
+        std::move(endpoint), LOAD_NORMAL, info.priority, session_, proxy_info_,
+        {}, PRIVACY_MODE_DISABLED, network_anonymization_key_,
+        SecureDnsPolicy::kDisable, SocketTag(), handles::kInvalidNetworkHandle,
+        net_log_, pending->handle.get(),
+        base::BindOnce(&PendingRequest::OnComplete,
+                       pending->weak_factory.GetWeakPtr()),
+        ClientSocketPool::ProxyAuthCallback());
+    if (rv == ERR_IO_PENDING) {
+      *out_request = std::move(pending);
+      return ERR_IO_PENDING;
+    }
+
+    *out_result = BuildResult(info.index, rv, std::move(pending->handle));
+    return rv;
+  }
+
+ private:
+  struct PendingRequest : public Request {
+    PendingRequest(ProxyPreambleTransport* transport,
+                   size_t index,
+                   StartCallback callback)
+        : transport(transport),
+          index(index),
+          handle(std::make_unique<ClientSocketHandle>()),
+          callback(std::move(callback)) {}
+    ~PendingRequest() override = default;
+
+    void OnComplete(int result) {
+      Result transport_result =
+          transport->BuildResult(index, result, std::move(handle));
+      StartCallback cb = std::move(callback);
+      if (cb) {
+        std::move(cb).Run(std::move(transport_result));
+      }
+    }
+
+    raw_ptr<ProxyPreambleTransport> transport;
+    size_t index;
+    std::unique_ptr<ClientSocketHandle> handle;
+    StartCallback callback;
+    base::WeakPtrFactory<PendingRequest> weak_factory{this};
+  };
+
+  Result BuildResult(size_t index,
+                     int result,
+                     std::unique_ptr<ClientSocketHandle> handle) {
+    if (result < 0) {
+      return Result(result, nullptr, nullptr);
+    }
+    return Result(
+        OK,
+        naive_proxy_delegate()->GetPreambleResponseHeaders(*proxy_server_,
+                                                           index),
+        std::make_unique<ProxyPreambleSourceStream>(std::move(handle)));
+  }
+
+  NaiveProxyDelegate* naive_proxy_delegate() const {
+    auto* proxy_delegate =
+        static_cast<NaiveProxyDelegate*>(session_->context().proxy_delegate);
+    DCHECK(proxy_delegate);
+    return proxy_delegate;
+  }
+
+  const ProxyInfo& proxy_info_;
+  raw_ptr<const ProxyServer> proxy_server_;
+  raw_ptr<HttpNetworkSession> session_;
+  const NetworkAnonymizationKey& network_anonymization_key_;
+  const NetLogWithSource& net_log_;
+};
 }  // namespace
 
 NaiveProxy::Tunnel::Tunnel() = default;
@@ -182,8 +318,12 @@ int NaiveProxy::DoAcceptComplete(int result) {
 int NaiveProxy::DoPreamble() {
   Tunnel& tunnel = tunnels_[next_id_ % concurrency_];
   DCHECK(WillCreateSession(tunnel.nak));
-  tunnel.url_getter = std::make_unique<PreambleGetter>(proxy_info_, session_,
-                                                       tunnel.nak, net_log_);
+  url::SchemeHostPort origin(url::kHttpsScheme, last_proxy_server_.GetHost(),
+                             last_proxy_server_.GetPort(),
+                             url::SchemeHostPort::ALREADY_CANONICALIZED);
+  tunnel.url_getter = std::make_unique<PreambleGetter>(
+      origin, std::make_unique<ProxyPreambleTransport>(proxy_info_, session_,
+                                                       tunnel.nak, net_log_));
   next_state_ = State::kPreambleComplete;
   return tunnel.url_getter->Start(io_callback_);
 }

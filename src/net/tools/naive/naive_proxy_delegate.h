@@ -69,7 +69,7 @@ class NaiveProxyDelegate : public ProxyDelegate {
   void SetPreambleRequestHeaders(const ProxyServer& proxy_server,
                                  size_t preamble_index,
                                  const HttpRequestHeaders& headers);
-  const HttpResponseHeaders* GetPreambleResponseHeaders(
+  scoped_refptr<HttpResponseHeaders> GetPreambleResponseHeaders(
       const ProxyServer& proxy_server,
       size_t preamble_index) const;
 
