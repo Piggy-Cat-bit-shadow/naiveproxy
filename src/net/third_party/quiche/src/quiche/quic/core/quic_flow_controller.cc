@@ -273,12 +273,25 @@ bool QuicFlowController::UpdateSendWindowOffset(
 }
 
 void QuicFlowController::EnsureWindowAtLeast(QuicByteCount window_size) {
-  if (receive_window_size_ >= window_size) {
+  // This is a floor, not an invitation to take one auto-tuning step.
+  // IncreaseWindowSize doubles at most once (and clamps to the limit), so
+  // when the request is more than twice the current window - possible with
+  // independent stream/session receive-window configuration - the old
+  // implementation returned while the window was still below |window_size|.
+  // An auto-tuning stream can request 1.5x its new window here; the session
+  // must be able to carry that immediately rather than remain the bottleneck
+  // until its own later updates happen to double again.
+  const QuicByteCount target =
+      std::min(window_size, receive_window_size_limit_);
+  if (receive_window_size_ >= target) {
     return;
   }
 
   QuicStreamOffset available_window = receive_window_offset_ - bytes_consumed_;
   IncreaseWindowSize();
+  if (receive_window_size_ < target) {
+    receive_window_size_ = target;
+  }
   UpdateReceiveWindowOffsetAndSendWindowUpdate(available_window);
 }
 
