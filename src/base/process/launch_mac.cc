@@ -160,11 +160,11 @@ class PosixSpawnFileActions {
 
 #if BUILDFLAG(IS_MAC)
   void Chdir(const char* path) {
-    if (__builtin_available(macOS 26, *)) {
-      DPSXCHECK(posix_spawn_file_actions_addchdir(&file_actions_, path));
-    } else {
-      DPSXCHECK(posix_spawn_file_actions_addchdir_np(&file_actions_, path));
-    }
+    // The Xcode 16.4 / macOS 15.5 SDK used by this fork does not declare the
+    // unprefixed POSIX spelling, even when __builtin_available says the newer
+    // runtime is present. The _np entry point has existed since macOS 10.15
+    // and the deployment target is 13.0, so use it on every SDK and runtime.
+    DPSXCHECK(posix_spawn_file_actions_addchdir_np(&file_actions_, path));
   }
 #endif
 
