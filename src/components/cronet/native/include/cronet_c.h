@@ -77,9 +77,10 @@ typedef intptr_t (*Cronet_DialerFunc)(void* context,
 // Compatibility: if Cronet_Engine_SetDialerIdleCallback is NOT registered, the
 // legacy contract is retained -- Cronet_Engine_Destroy waits for all dialer
 // callbacks to return before returning, so |context| may be released after
-// Destroy (Shutdown may block on a blocking callback). To get bounded
-// shutdown, install the idle callback before StartWithParams and release
-// context only when it fires.
+// Destroy (Shutdown may block on a blocking callback). Legacy UDP on_close
+// notifications are also invoked synchronously and therefore all settle before
+// Destroy returns, as in the old library. To get bounded shutdown, install the
+// idle callback before StartWithParams and release context only when it fires.
 CRONET_EXPORT void Cronet_Engine_SetDialer(Cronet_EnginePtr engine,
                                            Cronet_DialerFunc dialer,
                                            void* context);
@@ -89,13 +90,15 @@ CRONET_EXPORT void Cronet_Engine_SetDialer(Cronet_EnginePtr engine,
 typedef void (*Cronet_DialerIdleFunc)(void* user_data);
 
 // Registers the single callback that fires after every dialer callback that
-// could still be dispatched has returned. It runs asynchronously on a dedicated
-// FIFO notification thread (never inside Shutdown/Destroy/Abandon or on the
-// network thread), after all PendingDial/queued/delayed work belonging to this
-// engine is gone and after all earlier UDP on_close notifications have
-// finished. After it fires, no further Cronet_DialerFunc/Cronet_UdpDialerFunc
-// callback will be invoked. This is the point at which |user_data| and the
-// dialer |context| may be released. Must be called before StartWithParams.
+// could still be dispatched has returned. In this mode it runs asynchronously
+// on a dedicated FIFO notification thread belonging to this engine (never
+// inside Shutdown/Destroy/Abandon or on the network thread; another engine's
+// notifications are independent), after all PendingDial/queued/delayed work
+// belonging to this engine is gone and after all earlier UDP on_close
+// notifications for this engine have finished. After it fires, no further
+// Cronet_DialerFunc/Cronet_UdpDialerFunc callback will be invoked. This is the
+// point at which |user_data| and the dialer |context| may be released. Must be
+// called before StartWithParams.
 //
 // State settlement:
 //  * StartWithParams failure: all dialer/idle registrations stay attached to
@@ -135,10 +138,14 @@ CRONET_EXPORT void Cronet_Engine_SetDialerIdleCallback(
 // blocked callback; |context| must stay valid until
 // Cronet_Engine_SetDialerIdleCallback fires, and late results are discarded
 // after their fd/on_close are released. Without the idle callback the legacy
-// blocking-wait contract applies. on_close is called asynchronously on the
-// dedicated FIFO notification thread (never synchronously inside
-// Close/Abandon/Shutdown), exactly once, and may run after Shutdown/Destroy
-// returned. It is ordered before the dialer-idle callback for that engine.
+// blocking-wait contract applies: on_close is called synchronously (as in the
+// old library) and the destructor waits workers, so every on_close has settled
+// before Destroy returns. With the idle callback installed, on_close is called
+// asynchronously on that engine's dedicated FIFO notification thread (never
+// synchronously inside Close/Abandon/Shutdown), exactly once, may run after
+// Shutdown/Destroy returned, and is ordered before that engine's dialer-idle
+// callback. A blocked on_close only delays later notifications of the same
+// engine, not another engine's notifications or idle callback.
 // The returned socket can be:
 //   - AF_INET/AF_INET6 SOCK_DGRAM: Standard UDP socket
 //   - AF_UNIX SOCK_DGRAM: Unix domain datagram socket (Unix/macOS/Linux)

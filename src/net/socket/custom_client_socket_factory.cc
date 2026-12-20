@@ -9,6 +9,7 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "base/check.h"
@@ -17,16 +18,12 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/weak_ptr.h"
-#include "base/message_loop/message_pump_type.h"
-#include "base/no_destructor.h"
 #include "base/synchronization/condition_variable.h"
 #include "base/synchronization/lock.h"
 #include "base/task/sequenced_task_runner.h"
-#include "base/task/single_thread_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/thread_annotations.h"
 #include "base/threading/scoped_blocking_call.h"
-#include "base/threading/thread.h"
 #include "build/build_config.h"
 
 #if BUILDFLAG(IS_WIN)
@@ -68,47 +65,84 @@ namespace net {
 
 namespace {
 
-// Dedicated FIFO notification thread. External notifications (UDP on_close
-// and the dialer-idle callback) must not run synchronously inside a Chromium
-// destructor, under a lock, or on the network thread. They must also survive
-// ThreadPool shutdown (a CONTINUE_ON_SHUTDOWN task that has not started yet
-// can be dropped when the pool shuts down), so they have their own immortal
-// sequence. `base::NoDestructor` intentionally never stops this thread: it is
-// the last place a notification can be delivered while the process is alive.
-class ExternalCallbackRunner {
+// One FIFO notification worker per engine (DialerLifetime). Keeping this
+// engine-scoped is essential: a blocking on_close from engine A must not delay
+// engine B's on_close or idle callback, and teardown drops/destroys each queue
+// with its own lifetime. Notifications are never dispatched via ThreadPool, so
+// ThreadPool shutdown cannot drop an already queued on_close.
+//
+// In idle-callback mode, DialerLifetime::CloseAfterIdle appends the idle
+// callback after every previously queued on_close and then lets this queue
+// drain and delete itself on its own thread. In legacy (no idle callback) mode
+// DialerLifetime does not create this queue and runs on_close inline instead.
+class DialerNotificationQueue {
  public:
-  ExternalCallbackRunner() : thread_("CronetDialCB") {
-    base::Thread::Options options;
-    options.message_pump_type = base::MessagePumpType::IO;
-    CHECK(thread_.StartWithOptions(std::move(options)));
+  DialerNotificationQueue()
+      : worker_(&DialerNotificationQueue::RunLoop, this) {
+    worker_.detach();
+  }
+  ~DialerNotificationQueue() = default;
+  DialerNotificationQueue(const DialerNotificationQueue&) = delete;
+  DialerNotificationQueue& operator=(const DialerNotificationQueue&) = delete;
+
+  void Post(base::OnceClosure callback) {
+    if (!callback) {
+      return;
+    }
+    base::AutoLock lock(lock_);
+    tasks_.push_back(std::move(callback));
+    cv_.Signal();
   }
 
-  bool Post(base::OnceClosure callback) {
-    return thread_.task_runner()->PostTask(FROM_HERE,
-                                           std::move(callback));
+  // Must be called exactly once, after all Post calls for this engine. The
+  // idle callback is queued behind all pending on_close closures and the
+  // object deletes itself after draining the queue.
+  void CloseAfterIdle(base::OnceClosure on_idle) {
+    base::AutoLock lock(lock_);
+    if (on_idle) {
+      tasks_.push_back(std::move(on_idle));
+    }
+    closing_ = true;
+    cv_.Signal();
   }
 
  private:
-  base::Thread thread_;
-};
+  void RunLoop() {
+    for (;;) {
+      base::OnceClosure task;
+      {
+        base::AutoLock lock(lock_);
+        while (tasks_.empty() && !closing_) {
+          cv_.Wait();
+        }
+        if (tasks_.empty()) {
+          break;
+        }
+        task = std::move(tasks_.front());
+        tasks_.pop_front();
+      }
+      std::move(task).Run();
+    }
+    delete this;
+  }
 
-void RunExternalCallbackAsync(base::OnceClosure callback) {
-  if (!callback) {
-    return;
-  }
-  static base::NoDestructor<ExternalCallbackRunner> runner;
-  if (!runner->Post(std::move(callback))) {
-    // The runner thread is immortal and never stopped; a false return can only
-    // happen during process teardown. Never fall back to running the external
-    // callback synchronously: that would reintroduce re-entrant shutdown.
-    LOG(WARNING) << "External callback runner is not accepting tasks";
-  }
-}
+  base::Lock lock_;
+  base::ConditionVariable cv_{&lock_};
+  std::deque<base::OnceClosure> tasks_ GUARDED_BY(lock_);
+  bool closing_ GUARDED_BY(lock_) = false;
+  std::thread worker_;
+};
 
 }  // namespace
 
 void PostCustomDialerCallback(base::OnceClosure callback) {
-  RunExternalCallbackAsync(std::move(callback));
+  if (!callback) {
+    return;
+  }
+  // Used for the never-started-engine idle callback; there is no engine queue
+  // in that state and no on_close ordering to preserve.
+  auto* queue = new DialerNotificationQueue();
+  queue->CloseAfterIdle(std::move(callback));
 }
 
 class CustomClientSocketFactory::DialQueue
@@ -258,17 +292,41 @@ class CustomClientSocketFactory::DialerLifetime
     : public base::RefCountedThreadSafe<DialerLifetime> {
  public:
   explicit DialerLifetime(base::OnceClosure on_idle)
-      : on_idle_(std::move(on_idle)) {}
+      : on_idle_(std::move(on_idle)), legacy_inline_(on_idle_.is_null()) {
+    if (!legacy_inline_) {
+      notification_queue_ = new DialerNotificationQueue();
+    }
+  }
+
+  // Legacy callers (no idle callback installed) must have every on_close
+  // callback finished before Engine destruction returns. They therefore keep
+  // the historical synchronous on_close invocation, which is covered by the
+  // factory destructor's WaitForIdle(). Idle-callback callers use the
+  // engine-scoped FIFO queue so their shutdown remains bounded.
+  void DispatchOnClose(base::OnceClosure on_close) {
+    if (!on_close) {
+      return;
+    }
+    if (legacy_inline_) {
+      std::move(on_close).Run();
+      return;
+    }
+    notification_queue_->Post(std::move(on_close));
+  }
 
  private:
   friend class base::RefCountedThreadSafe<DialerLifetime>;
   ~DialerLifetime() {
-    if (on_idle_) {
-      RunExternalCallbackAsync(std::move(on_idle_));
+    if (notification_queue_) {
+      DialerNotificationQueue* queue = notification_queue_;
+      notification_queue_ = nullptr;
+      queue->CloseAfterIdle(std::move(on_idle_));
     }
   }
 
   base::OnceClosure on_idle_;
+  bool legacy_inline_ = false;
+  DialerNotificationQueue* notification_queue_ = nullptr;
 };
 
 namespace {
@@ -289,6 +347,7 @@ class DialResult {
     local_address = std::move(other.local_address);
     local_port = std::exchange(other.local_port, 0);
     on_close = std::move(other.on_close);
+    dialer_lifetime = std::move(other.dialer_lifetime);
     return *this;
   }
   ~DialResult() { Reset(); }
@@ -316,7 +375,13 @@ class DialResult {
       socket = kInvalidSocket;
     }
     if (on_close) {
-      RunExternalCallbackAsync(std::move(on_close));
+      if (dialer_lifetime) {
+        dialer_lifetime->DispatchOnClose(std::move(on_close));
+      } else {
+        // Defensive fallback for a result that was never associated with a
+        // factory lifetime (cannot happen through normal dial paths).
+        std::move(on_close).Run();
+      }
     }
   }
 
@@ -325,6 +390,7 @@ class DialResult {
   std::string local_address;
   uint16_t local_port = 0;
   base::OnceClosure on_close;
+  scoped_refptr<CustomClientSocketFactory::DialerLifetime> dialer_lifetime;
 };
 
 class PendingDial : public base::RefCountedThreadSafe<PendingDial> {
@@ -430,6 +496,7 @@ class PendingDial : public base::RefCountedThreadSafe<PendingDial> {
       base::ScopedBlockingCall scoped_blocking_call(
           FROM_HERE, base::BlockingType::WILL_BLOCK);
       result = std::move(dial).Run();
+      result.dialer_lifetime = dialer_lifetime_;
     }
     base::OnceClosure reply;
     {
@@ -602,7 +669,11 @@ class ConnectedDatagramClientSocket
     connected_ = false;
     socket_.reset();
     if (on_close_) {
-      RunExternalCallbackAsync(std::move(on_close_));
+      if (dialer_lifetime_) {
+        dialer_lifetime_->DispatchOnClose(std::move(on_close_));
+      } else {
+        std::move(on_close_).Run();
+      }
     }
   }
 
@@ -668,7 +739,9 @@ class ConnectedDatagramClientSocket
     if (!factory_) {
       return ERR_ABORTED;
     }
-    return AdoptDialResult(DialUDP(dialer_, address), address);
+    DialResult result = DialUDP(dialer_, address);
+    result.dialer_lifetime = dialer_lifetime_;
+    return AdoptDialResult(std::move(result), address);
   }
 
   int DoConnectAsync(const IPEndPoint& address,
