@@ -457,6 +457,16 @@ int PreambleGetter::DoReadComplete(size_t preamble_index, int result) {
     }
 
     std::string_view path = gurl.PathForRequestPiece();
+    // Start() resolves this stored path against |root_| again. A path that
+    // begins with "//" is a network-path reference there and would select a
+    // different origin than the same-origin |gurl| accepted above. Validate
+    // the exact URL that Start() will build, not just the original link.
+    GURL resolved = root_.Resolve(path);
+    if (!resolved.is_valid() || resolved.scheme() != origin_.scheme() ||
+        resolved.host() != origin_.host() ||
+        resolved.EffectiveIntPort() != origin_.port()) {
+      continue;
+    }
     bool added = false;
     for (const std::unique_ptr<Request>& r : requests_) {
       if (r->path == path) {
