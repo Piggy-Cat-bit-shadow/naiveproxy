@@ -291,6 +291,13 @@ class CustomClientSocketFactory::DialQueue
 class CustomClientSocketFactory::DialerLifetime
     : public base::RefCountedThreadSafe<DialerLifetime> {
  public:
+  // Each accepted UDP dial may owe at most one on_close notification. Reserve
+  // that obligation before invoking the UDP dialer; at the limit new UDP dials
+  // fail with ERR_INSUFFICIENT_RESOURCES instead of growing this engine's
+  // notification deque without bound. Already accepted notifications still run
+  // exactly once. Legacy inline mode has no queue and is not limited.
+  static constexpr size_t kMaxOutstandingUdpNotifications = 64;
+
   explicit DialerLifetime(base::OnceClosure on_idle)
       : on_idle_(std::move(on_idle)), legacy_inline_(on_idle_.is_null()) {
     if (!legacy_inline_) {
@@ -303,15 +310,50 @@ class CustomClientSocketFactory::DialerLifetime
   // the historical synchronous on_close invocation, which is covered by the
   // factory destructor's WaitForIdle(). Idle-callback callers use the
   // engine-scoped FIFO queue so their shutdown remains bounded.
-  void DispatchOnClose(base::OnceClosure on_close) {
+  bool TryReserveNotification() {
+    if (legacy_inline_) {
+      return true;
+    }
+    if (outstanding_notifications_.fetch_add(1, std::memory_order_relaxed) >=
+        kMaxOutstandingUdpNotifications) {
+      outstanding_notifications_.fetch_sub(1, std::memory_order_relaxed);
+      return false;
+    }
+    return true;
+  }
+
+  void ReleaseNotificationReservation() {
+    if (legacy_inline_) {
+      return;
+    }
+    outstanding_notifications_.fetch_sub(1, std::memory_order_relaxed);
+  }
+
+  void DispatchOnClose(base::OnceClosure on_close, bool reserved) {
     if (!on_close) {
+      if (reserved) {
+        ReleaseNotificationReservation();
+      }
       return;
     }
     if (legacy_inline_) {
       std::move(on_close).Run();
       return;
     }
-    notification_queue_->Post(std::move(on_close));
+    if (reserved) {
+      // The reservation stays held until the callback really finishes (not
+      // merely until it is queued), so a blocked on_close keeps its own slot
+      // occupied and prevents unbounded admitted obligations.
+      notification_queue_->Post(base::BindOnce(
+          [](scoped_refptr<DialerLifetime> lifetime,
+             base::OnceClosure callback) {
+            std::move(callback).Run();
+            lifetime->ReleaseNotificationReservation();
+          },
+          base::WrapRefCounted(this), std::move(on_close)));
+    } else {
+      notification_queue_->Post(std::move(on_close));
+    }
   }
 
  private:
@@ -327,6 +369,7 @@ class CustomClientSocketFactory::DialerLifetime
   base::OnceClosure on_idle_;
   bool legacy_inline_ = false;
   DialerNotificationQueue* notification_queue_ = nullptr;
+  std::atomic<size_t> outstanding_notifications_{0};
 };
 
 namespace {
@@ -348,6 +391,8 @@ class DialResult {
     local_port = std::exchange(other.local_port, 0);
     on_close = std::move(other.on_close);
     dialer_lifetime = std::move(other.dialer_lifetime);
+    notification_reserved =
+        std::exchange(other.notification_reserved, false);
     return *this;
   }
   ~DialResult() { Reset(); }
@@ -376,12 +421,19 @@ class DialResult {
     }
     if (on_close) {
       if (dialer_lifetime) {
-        dialer_lifetime->DispatchOnClose(std::move(on_close));
+        dialer_lifetime->DispatchOnClose(std::move(on_close),
+                                         notification_reserved);
       } else {
         // Defensive fallback for a result that was never associated with a
         // factory lifetime (cannot happen through normal dial paths).
         std::move(on_close).Run();
       }
+      notification_reserved = false;
+    } else if (notification_reserved) {
+      if (dialer_lifetime) {
+        dialer_lifetime->ReleaseNotificationReservation();
+      }
+      notification_reserved = false;
     }
   }
 
@@ -391,6 +443,7 @@ class DialResult {
   uint16_t local_port = 0;
   base::OnceClosure on_close;
   scoped_refptr<CustomClientSocketFactory::DialerLifetime> dialer_lifetime;
+  bool notification_reserved = false;
 };
 
 class PendingDial : public base::RefCountedThreadSafe<PendingDial> {
@@ -402,7 +455,8 @@ class PendingDial : public base::RefCountedThreadSafe<PendingDial> {
       scoped_refptr<CustomClientSocketFactory::DialerLifetime> dialer_lifetime,
       const IPEndPoint& address,
       DialCallback dial,
-      base::OnceClosure reply) {
+      base::OnceClosure reply,
+      bool notification_reserved = false) {
     auto pending_dial = base::MakeRefCounted<PendingDial>();
     pending_dial->dial_queue_ = std::move(dial_queue);
     pending_dial->dialer_lifetime_ = std::move(dialer_lifetime);
@@ -411,6 +465,7 @@ class PendingDial : public base::RefCountedThreadSafe<PendingDial> {
     pending_dial->reply_task_runner_ =
         base::SequencedTaskRunner::GetCurrentDefault();
     pending_dial->reply_ = std::move(reply);
+    pending_dial->notification_reserved_ = notification_reserved;
 
     const bool is_dns_reserved =
         address.address().IsLoopback() && address.port() == 53;
@@ -464,9 +519,19 @@ class PendingDial : public base::RefCountedThreadSafe<PendingDial> {
 
  private:
   friend class base::RefCountedThreadSafe<PendingDial>;
-  ~PendingDial() = default;
+  ~PendingDial() {
+    if (notification_reserved_ && dialer_lifetime_) {
+      dialer_lifetime_->ReleaseNotificationReservation();
+    }
+  }
 
   void StartFailed(int error) {
+    if (notification_reserved_) {
+      if (dialer_lifetime_) {
+        dialer_lifetime_->ReleaseNotificationReservation();
+      }
+      notification_reserved_ = false;
+    }
     base::OnceClosure reply;
     {
       base::AutoLock lock(lock_);
@@ -497,6 +562,10 @@ class PendingDial : public base::RefCountedThreadSafe<PendingDial> {
           FROM_HERE, base::BlockingType::WILL_BLOCK);
       result = std::move(dial).Run();
       result.dialer_lifetime = dialer_lifetime_;
+      if (notification_reserved_) {
+        result.notification_reserved = true;
+        notification_reserved_ = false;
+      }
     }
     base::OnceClosure reply;
     {
@@ -521,6 +590,7 @@ class PendingDial : public base::RefCountedThreadSafe<PendingDial> {
   base::Lock lock_;
   bool abandoned_ GUARDED_BY(lock_) = false;
   DialResult result_ GUARDED_BY(lock_);
+  bool notification_reserved_ = false;
 };
 
 DialResult DialTCP(CustomClientSocketFactory::DialerCallback dialer,
@@ -670,10 +740,17 @@ class ConnectedDatagramClientSocket
     socket_.reset();
     if (on_close_) {
       if (dialer_lifetime_) {
-        dialer_lifetime_->DispatchOnClose(std::move(on_close_));
+        dialer_lifetime_->DispatchOnClose(std::move(on_close_),
+                                          on_close_reserved_);
       } else {
         std::move(on_close_).Run();
       }
+      on_close_reserved_ = false;
+    } else if (on_close_reserved_) {
+      if (dialer_lifetime_) {
+        dialer_lifetime_->ReleaseNotificationReservation();
+      }
+      on_close_reserved_ = false;
     }
   }
 
@@ -739,8 +816,12 @@ class ConnectedDatagramClientSocket
     if (!factory_) {
       return ERR_ABORTED;
     }
+    if (!dialer_lifetime_->TryReserveNotification()) {
+      return ERR_INSUFFICIENT_RESOURCES;
+    }
     DialResult result = DialUDP(dialer_, address);
     result.dialer_lifetime = dialer_lifetime_;
+    result.notification_reserved = true;
     return AdoptDialResult(std::move(result), address);
   }
 
@@ -752,12 +833,16 @@ class ConnectedDatagramClientSocket
     if (!factory_) {
       return ERR_ABORTED;
     }
+    if (!dialer_lifetime_->TryReserveNotification()) {
+      return ERR_INSUFFICIENT_RESOURCES;
+    }
     connect_callback_ = std::move(callback);
     pending_dial_ = PendingDial::Start(
         dial_queue_, dialer_lifetime_, address,
         base::BindOnce(&DialUDP, dialer_, address),
         base::BindOnce(&ConnectedDatagramClientSocket::OnDialComplete,
-                       weak_factory_.GetWeakPtr(), address));
+                       weak_factory_.GetWeakPtr(), address),
+        /*notification_reserved=*/true);
     if (factory_) {
       factory_->AddPendingConnect(this);
     }
@@ -838,6 +923,14 @@ class ConnectedDatagramClientSocket
     }
 
     on_close_ = std::move(result.on_close);
+    on_close_reserved_ = result.notification_reserved;
+    result.notification_reserved = false;
+    if (!on_close_ && on_close_reserved_) {
+      if (dialer_lifetime_) {
+        dialer_lifetime_->ReleaseNotificationReservation();
+      }
+      on_close_reserved_ = false;
+    }
     peer_address_ = address;
     connected_ = true;
     return OK;
@@ -1105,6 +1198,7 @@ class ConnectedDatagramClientSocket
   scoped_refptr<PendingDial> pending_dial_;
   CompletionOnceCallback connect_callback_;
   base::OnceClosure on_close_;
+  bool on_close_reserved_ = false;
   NetLogWithSource net_log_;
 
 #if BUILDFLAG(IS_WIN)

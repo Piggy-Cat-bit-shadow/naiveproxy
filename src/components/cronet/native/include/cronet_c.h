@@ -146,6 +146,13 @@ CRONET_EXPORT void Cronet_Engine_SetDialerIdleCallback(
 // Shutdown/Destroy returned, and is ordered before that engine's dialer-idle
 // callback. A blocked on_close only delays later notifications of the same
 // engine, not another engine's notifications or idle callback.
+// Notification budget (idle-callback mode): at most 64 accepted UDP dials per
+// engine may have an outstanding on_close obligation. When that budget is full
+// (for example the first on_close is blocked), new UDP dial attempts fail with
+// ERR_INSUFFICIENT_RESOURCES before the dialer is invoked, so a new obligation
+// is not accepted. Every already-accepted on_close still runs exactly once;
+// completing one returns its slot. Engine shutdown remains bounded and other
+// engines have independent budgets/queues. Legacy inline mode has no queue.
 // The returned socket can be:
 //   - AF_INET/AF_INET6 SOCK_DGRAM: Standard UDP socket
 //   - AF_UNIX SOCK_DGRAM: Unix domain datagram socket (Unix/macOS/Linux)
