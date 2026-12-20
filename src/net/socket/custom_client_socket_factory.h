@@ -65,6 +65,8 @@ class NET_EXPORT CustomClientSocketFactory : public ClientSocketFactory {
 
   CustomClientSocketFactory(DialerCallback tcp_dialer,
                             UdpDialerCallback udp_dialer);
+  // Cancels queued dials and abandons in-flight ones without waiting for a
+  // custom dialer callback (which may block). A late result is released.
   ~CustomClientSocketFactory() override;
 
   CustomClientSocketFactory(const CustomClientSocketFactory&) = delete;

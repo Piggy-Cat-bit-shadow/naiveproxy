@@ -49,6 +49,11 @@ CRONET_EXPORT void* Cronet_CreateCertVerifierWithRootCerts(
 // Returns: connected socket fd on success, negative net error code on failure.
 // Called on a blocking thread pool worker; it may block until the connection
 // is established. A socket returned after the request was abandoned is closed.
+// Shutdown does not wait for a blocked callback: an already invoked callback
+// may still be running when Cronet_Engine_Shutdown()/Destroy() returns, and a
+// late result is discarded (its fd is closed) without calling the socket
+// callback. Queued dials that never started are cancelled. |context| must stay
+// valid until every callback that was already invoked has returned.
 // Common error codes:
 //   -102: ERR_CONNECTION_REFUSED
 //   -104: ERR_CONNECTION_FAILED
@@ -82,6 +87,9 @@ CRONET_EXPORT void Cronet_Engine_SetDialer(Cronet_EnginePtr engine,
 // Called on a blocking thread pool worker for asynchronous connects; it may
 // block. A socket returned after the request was abandoned is closed and its
 // on_close is notified.
+// As with Cronet_DialerFunc, shutdown does not wait for a blocked callback;
+// |context| must stay valid until every invoked callback has returned, and
+// late results are discarded after their fd/on_close are released.
 // The returned socket can be:
 //   - AF_INET/AF_INET6 SOCK_DGRAM: Standard UDP socket
 //   - AF_UNIX SOCK_DGRAM: Unix domain datagram socket (Unix/macOS/Linux)

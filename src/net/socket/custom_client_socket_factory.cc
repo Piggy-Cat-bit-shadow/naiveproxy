@@ -4,11 +4,13 @@
 
 #include "net/socket/custom_client_socket_factory.h"
 
+#include <atomic>
+#include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <utility>
 
-#include "base/containers/circular_deque.h"
 #include "base/functional/bind.h"
 #include "base/logging.h"
 #include "base/memory/raw_ptr.h"
@@ -62,17 +64,31 @@ namespace net {
 class CustomClientSocketFactory::DialQueue
     : public base::RefCountedThreadSafe<DialQueue> {
  public:
+  enum class PostResult {
+    kPosted,
+    kQueued,
+    kQueueFull,
+    kPostFailed,
+  };
+
   DialQueue() = default;
   DialQueue(const DialQueue&) = delete;
   DialQueue& operator=(const DialQueue&) = delete;
 
-  void Post(base::OnceClosure task, bool limited) {
+  uint64_t NextId() {
+    return next_id_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  PostResult Post(uint64_t id, base::OnceClosure task, bool limited) {
     {
       base::AutoLock lock(lock_);
       if (limited) {
         if (limited_workers_ == kMaxConcurrentDials) {
-          tasks_.push_back(std::move(task));
-          return;
+          if (tasks_.size() >= kMaxQueuedDials) {
+            return PostResult::kQueueFull;
+          }
+          tasks_.push_back(QueuedTask{id, std::move(task)});
+          return PostResult::kQueued;
         }
         ++limited_workers_;
       }
@@ -86,9 +102,26 @@ class CustomClientSocketFactory::DialQueue
                            std::move(task), limited))) {
       base::AutoLock lock(lock_);
       FinishWorkerLocked(limited);
+      return PostResult::kPostFailed;
     }
+    return PostResult::kPosted;
   }
 
+  // Removes a task that has not started yet. Returns true if a queued task was
+  // removed. A task that a worker already popped cannot be cancelled here.
+  bool Cancel(uint64_t id) {
+    base::AutoLock lock(lock_);
+    for (auto it = tasks_.begin(); it != tasks_.end(); ++it) {
+      if (it->id == id) {
+        tasks_.erase(it);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Testing helper only. Do not call from a destructor or from the network
+  // thread: an in-flight dialer callback is allowed to block indefinitely.
   void WaitForIdle() {
     base::AutoLock lock(lock_);
     while (workers_ != 0) {
@@ -101,6 +134,12 @@ class CustomClientSocketFactory::DialQueue
   ~DialQueue() = default;
 
   static constexpr size_t kMaxConcurrentDials = 16;
+  static constexpr size_t kMaxQueuedDials = 64;
+
+  struct QueuedTask {
+    uint64_t id;
+    base::OnceClosure task;
+  };
 
   void Run(base::OnceClosure task, bool limited) {
     while (true) {
@@ -110,7 +149,7 @@ class CustomClientSocketFactory::DialQueue
         FinishWorkerLocked(limited);
         return;
       }
-      task = std::move(tasks_.front());
+      task = std::move(tasks_.front().task);
       tasks_.pop_front();
     }
   }
@@ -128,7 +167,8 @@ class CustomClientSocketFactory::DialQueue
   base::ConditionVariable idle_{&lock_};
   size_t workers_ GUARDED_BY(lock_) = 0;
   size_t limited_workers_ GUARDED_BY(lock_) = 0;
-  base::circular_deque<base::OnceClosure> tasks_ GUARDED_BY(lock_);
+  std::atomic<uint64_t> next_id_{1};
+  std::deque<QueuedTask> tasks_ GUARDED_BY(lock_);
 };
 
 namespace {
@@ -192,16 +232,35 @@ class PendingDial : public base::RefCountedThreadSafe<PendingDial> {
   using DialCallback = base::OnceCallback<DialResult()>;
 
   static scoped_refptr<PendingDial> Start(
-      CustomClientSocketFactory::DialQueue* dial_queue,
+      scoped_refptr<CustomClientSocketFactory::DialQueue> dial_queue,
       const IPEndPoint& address,
       DialCallback dial,
       base::OnceClosure reply) {
     auto pending_dial = base::MakeRefCounted<PendingDial>();
-    dial_queue->Post(
-        base::BindOnce(&PendingDial::Run, pending_dial, std::move(dial),
-                       base::SequencedTaskRunner::GetCurrentDefault(),
-                       std::move(reply)),
-        !address.address().IsLoopback() || address.port() != 53);
+    pending_dial->dial_queue_ = std::move(dial_queue);
+    pending_dial->id_ = pending_dial->dial_queue_->NextId();
+    pending_dial->dial_ = std::move(dial);
+    pending_dial->reply_task_runner_ =
+        base::SequencedTaskRunner::GetCurrentDefault();
+    pending_dial->reply_ = std::move(reply);
+
+    const CustomClientSocketFactory::DialQueue::PostResult post_result =
+        pending_dial->dial_queue_->Post(
+            pending_dial->id_, base::BindOnce(&PendingDial::Run, pending_dial),
+            !address.address().IsLoopback() || address.port() != 53);
+    if (post_result ==
+            CustomClientSocketFactory::DialQueue::PostResult::kQueueFull ||
+        post_result ==
+            CustomClientSocketFactory::DialQueue::PostResult::kPostFailed) {
+      // Connect() returned ERR_IO_PENDING, so a failure to get a worker must
+      // still be reported through the same asynchronous reply. Otherwise the
+      // caller would wait forever for OnDialComplete.
+      pending_dial->StartFailed(
+          post_result ==
+                  CustomClientSocketFactory::DialQueue::PostResult::kQueueFull
+              ? ERR_INSUFFICIENT_RESOURCES
+              : ERR_FAILED);
+    }
     return pending_dial;
   }
 
@@ -216,23 +275,45 @@ class PendingDial : public base::RefCountedThreadSafe<PendingDial> {
 
   void Abandon() {
     DialResult result;
-    base::AutoLock lock(lock_);
-    abandoned_ = true;
-    result = std::move(result_);
+    {
+      base::AutoLock lock(lock_);
+      abandoned_ = true;
+      result = std::move(result_);
+    }
+    // If the task is still queued, take it out so a blocked pool of dialer
+    // workers cannot keep an unbounded backlog of already-cancelled sockets.
+    // This happens after |abandoned_| is set so a worker racing with the
+    // dequeue either removes the task or observes the abandonment instead of
+    // starting a dial for a socket that no longer exists.
+    // The queued closure holds a reference to |this|; the caller of Abandon()
+    // holds another one for the duration of this call.
+    dial_queue_->Cancel(id_);
   }
 
  private:
   friend class base::RefCountedThreadSafe<PendingDial>;
   ~PendingDial() = default;
 
-  void Run(DialCallback dial,
-           scoped_refptr<base::SequencedTaskRunner> reply_task_runner,
-           base::OnceClosure reply) {
+  void StartFailed(int error) {
+    base::OnceClosure reply;
+    {
+      base::AutoLock lock(lock_);
+      result_.rv = error;
+      reply = std::move(reply_);
+    }
+    if (reply) {
+      reply_task_runner_->PostTask(FROM_HERE, std::move(reply));
+    }
+  }
+
+  void Run() {
+    DialCallback dial;
     {
       base::AutoLock lock(lock_);
       if (abandoned_) {
         return;
       }
+      dial = std::move(dial_);
     }
     DialResult result;
     {
@@ -240,16 +321,25 @@ class PendingDial : public base::RefCountedThreadSafe<PendingDial> {
           FROM_HERE, base::BlockingType::WILL_BLOCK);
       result = std::move(dial).Run();
     }
+    base::OnceClosure reply;
     {
       base::AutoLock lock(lock_);
       if (abandoned_) {
         return;
       }
       result_ = std::move(result);
+      reply = std::move(reply_);
     }
-    reply_task_runner->PostTask(FROM_HERE, std::move(reply));
+    if (reply) {
+      reply_task_runner_->PostTask(FROM_HERE, std::move(reply));
+    }
   }
 
+  scoped_refptr<CustomClientSocketFactory::DialQueue> dial_queue_;
+  uint64_t id_ = 0;
+  DialCallback dial_;
+  scoped_refptr<base::SequencedTaskRunner> reply_task_runner_;
+  base::OnceClosure reply_;
   base::Lock lock_;
   bool abandoned_ GUARDED_BY(lock_) = false;
   DialResult result_ GUARDED_BY(lock_);
@@ -462,6 +552,9 @@ class ConnectedDatagramClientSocket
     if (connected_) {
       return OK;
     }
+    if (!factory_) {
+      return ERR_ABORTED;
+    }
     return AdoptDialResult(DialUDP(dialer_, address), address);
   }
 
@@ -470,9 +563,12 @@ class ConnectedDatagramClientSocket
     if (connected_) {
       return OK;
     }
+    if (!factory_) {
+      return ERR_ABORTED;
+    }
     connect_callback_ = std::move(callback);
     pending_dial_ = PendingDial::Start(
-        dial_queue_.get(), address, base::BindOnce(&DialUDP, dialer_, address),
+        dial_queue_, address, base::BindOnce(&DialUDP, dialer_, address),
         base::BindOnce(&ConnectedDatagramClientSocket::OnDialComplete,
                        weak_factory_.GetWeakPtr(), address));
     if (factory_) {
@@ -904,6 +1000,9 @@ class CustomTransportClientSocket
     if (addresses_.empty()) {
       return ERR_NAME_NOT_RESOLVED;
     }
+    if (!factory_) {
+      return ERR_ABORTED;
+    }
     connect_callback_ = std::move(callback);
     address_index_ = 0;
     DialCurrentAddress();
@@ -1029,7 +1128,7 @@ class CustomTransportClientSocket
   void DialCurrentAddress() {
     const IPEndPoint& address = addresses_[address_index_];
     pending_dial_ = PendingDial::Start(
-        dial_queue_.get(), address, base::BindOnce(&DialTCP, dialer_, address),
+        dial_queue_, address, base::BindOnce(&DialTCP, dialer_, address),
         base::BindOnce(&CustomTransportClientSocket::OnDialComplete,
                        weak_factory_.GetWeakPtr()));
   }
@@ -1099,7 +1198,11 @@ CustomClientSocketFactory::~CustomClientSocketFactory() {
   while (!pending_connects_.empty()) {
     (*pending_connects_.begin())->CancelPendingConnect();
   }
-  dial_queue_->WaitForIdle();
+  // Do not wait for dial workers here. Custom dialer callbacks are allowed to
+  // block, are not cancellable, and may finish after this factory (and its
+  // URLRequestContext) is gone. CancelPendingConnect() abandoned every
+  // socket and dequeued its pending task; PendingDial/DialQueue are refcounted
+  // and only touch their own state and the socket WeakPtr after this point.
 }
 
 void CustomClientSocketFactory::AddPendingConnect(
