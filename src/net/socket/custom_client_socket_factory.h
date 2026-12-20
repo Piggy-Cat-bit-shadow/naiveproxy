@@ -67,10 +67,13 @@ class NET_EXPORT CustomClientSocketFactory : public ClientSocketFactory {
   CustomClientSocketFactory(DialerCallback tcp_dialer,
                             UdpDialerCallback udp_dialer,
                             base::OnceClosure dialer_idle = base::OnceClosure());
-  // Cancels queued dials and abandons in-flight ones without waiting for a
-  // custom dialer callback (which may block). A late result is released.
-  // dialer_idle runs once all dialer callbacks that may still be dispatched
-  // have returned (and no queued dial remains).
+  // Cancels queued dials and abandons in-flight ones. With dialer_idle set,
+  // destruction does not wait for a blocking custom dialer callback; a late
+  // result is released and dialer_idle runs once all callbacks that may still
+  // be dispatched have returned (and no queued dial remains). Without
+  // dialer_idle, the legacy contract waits for those callbacks before
+  // returning. Ordinary dials have 16 running + 64 queued slots; loopback:53
+  // DNS dials have a separate reserved 16 + 64 budget.
   ~CustomClientSocketFactory() override;
 
   CustomClientSocketFactory(const CustomClientSocketFactory&) = delete;
@@ -105,11 +108,19 @@ class NET_EXPORT CustomClientSocketFactory : public ClientSocketFactory {
   DialerCallback tcp_dialer_;
   UdpDialerCallback udp_dialer_;
   scoped_refptr<DialQueue> dial_queue_;
+  // Legacy callers that never installed a dialer-idle callback keep the old
+  // contract: destruction waits until all dialer callbacks have returned.
+  bool wait_for_idle_on_destroy_ = false;
   scoped_refptr<DialerLifetime> dialer_lifetime_;
   std::set<raw_ptr<PendingConnect>> pending_connects_;
 
   base::WeakPtrFactory<CustomClientSocketFactory> weak_factory_{this};
 };
+
+// Runs a user-supplied dialer-related callback (for example the dialer-idle
+// callback of a never-started engine) on the dedicated blocking notification
+// thread, never inline in a destructor or on the network thread.
+NET_EXPORT void PostCustomDialerCallback(base::OnceClosure callback);
 
 }  // namespace net
 

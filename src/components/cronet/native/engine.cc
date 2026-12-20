@@ -37,6 +37,7 @@
 #include "net/cert/multi_threaded_cert_verifier.h"
 #include "net/cert/x509_certificate.h"
 #include "net/cert/x509_util.h"
+#include "net/socket/custom_client_socket_factory.h"
 #include "third_party/boringssl/src/pki/cert_errors.h"
 #include "third_party/boringssl/src/pki/parse_certificate.h"
 #include "third_party/boringssl/src/pki/parsed_certificate.h"
@@ -241,6 +242,20 @@ Cronet_EngineImpl::Cronet_EngineImpl()
 
 Cronet_EngineImpl::~Cronet_EngineImpl() {
   Shutdown();
+  // If the engine was never started (or StartWithParams failed and the caller
+  // chose not to retry), no factory or dialer callback was ever created. The
+  // registered idle callback is the caller's release point for that state; run
+  // it asynchronously exactly once here. A started engine moved dialer_idle_
+  // into its URLRequestContextConfig, so this cannot double-fire.
+  if (dialer_idle_) {
+    auto* idle_callback = dialer_idle_;
+    void* idle_context = dialer_idle_context_;
+    dialer_idle_ = nullptr;
+    dialer_idle_context_ = nullptr;
+    net::PostCustomDialerCallback(base::BindOnce(
+        [](void (*callback)(void*), void* context) { callback(context); },
+        idle_callback, idle_context));
+  }
 }
 
 Cronet_RESULT Cronet_EngineImpl::StartWithParams(
@@ -305,32 +320,6 @@ Cronet_RESULT Cronet_EngineImpl::StartWithParams(
   std::unique_ptr<URLRequestContextConfig> config =
       context_config_builder.Build();
 
-  // Set custom dialer if provided.
-  if (dialer_) {
-    config->dialer = dialer_;
-    config->dialer_context = dialer_context_;
-    dialer_ = nullptr;
-    dialer_context_ = nullptr;
-  }
-
-  // Set custom UDP dialer if provided.
-  if (udp_dialer_) {
-    config->udp_dialer = udp_dialer_;
-    config->udp_dialer_context = udp_dialer_context_;
-    config->udp_socket_close = udp_socket_close_;
-    udp_dialer_ = nullptr;
-    udp_dialer_context_ = nullptr;
-    udp_socket_close_ = nullptr;
-  }
-
-  // Set the dialer-idle callback if provided.
-  if (dialer_idle_) {
-    config->dialer_idle = dialer_idle_;
-    config->dialer_idle_context = dialer_idle_context_;
-    dialer_idle_ = nullptr;
-    dialer_idle_context_ = nullptr;
-  }
-
   for (const auto& public_key_pins : params->public_key_pins) {
     auto pkp = std::make_unique<URLRequestContextConfig::Pkp>(
         public_key_pins.host, public_key_pins.include_subdomains,
@@ -358,6 +347,34 @@ Cronet_RESULT Cronet_EngineImpl::StartWithParams(
     config->quic_hints.push_back(
         std::make_unique<URLRequestContextConfig::QuicHint>(
             quic_hint.host, quic_hint.port, quic_hint.alternate_port));
+  }
+
+  // Move the custom dialer callbacks into the config only after every
+  // validation that can fail has succeeded. If a bad public key pin (or any
+  // later validation) returns an error above, the engine keeps its registered
+  // callbacks, so a later retry of StartWithParams still installs them and the
+  // idle callback is not lost with a destroyed temporary config.
+  if (dialer_) {
+    config->dialer = dialer_;
+    config->dialer_context = dialer_context_;
+    dialer_ = nullptr;
+    dialer_context_ = nullptr;
+  }
+
+  if (udp_dialer_) {
+    config->udp_dialer = udp_dialer_;
+    config->udp_dialer_context = udp_dialer_context_;
+    config->udp_socket_close = udp_socket_close_;
+    udp_dialer_ = nullptr;
+    udp_dialer_context_ = nullptr;
+    udp_socket_close_ = nullptr;
+  }
+
+  if (dialer_idle_) {
+    config->dialer_idle = dialer_idle_;
+    config->dialer_idle_context = dialer_idle_context_;
+    dialer_idle_ = nullptr;
+    dialer_idle_context_ = nullptr;
   }
 
   context_ = std::make_unique<CronetContext>(std::move(config),

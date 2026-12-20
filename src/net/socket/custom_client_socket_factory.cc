@@ -11,17 +11,22 @@
 #include <string>
 #include <utility>
 
+#include "base/check.h"
 #include "base/functional/bind.h"
 #include "base/logging.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/weak_ptr.h"
+#include "base/message_loop/message_pump_type.h"
+#include "base/no_destructor.h"
 #include "base/synchronization/condition_variable.h"
 #include "base/synchronization/lock.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/task/single_thread_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/thread_annotations.h"
 #include "base/threading/scoped_blocking_call.h"
+#include "base/threading/thread.h"
 #include "build/build_config.h"
 
 #if BUILDFLAG(IS_WIN)
@@ -63,35 +68,48 @@ namespace net {
 
 namespace {
 
-// User notifications (UDP on_close and the dialer-idle callback) must never
-// run synchronously inside a Chromium destructor, under a lock, or on the
-// network thread: they are externally supplied callbacks and may block or
-// re-enter the engine. Dispatch them to a blocking worker instead.
+// Dedicated FIFO notification thread. External notifications (UDP on_close
+// and the dialer-idle callback) must not run synchronously inside a Chromium
+// destructor, under a lock, or on the network thread. They must also survive
+// ThreadPool shutdown (a CONTINUE_ON_SHUTDOWN task that has not started yet
+// can be dropped when the pool shuts down), so they have their own immortal
+// sequence. `base::NoDestructor` intentionally never stops this thread: it is
+// the last place a notification can be delivered while the process is alive.
+class ExternalCallbackRunner {
+ public:
+  ExternalCallbackRunner() : thread_("CronetDialCB") {
+    base::Thread::Options options;
+    options.message_pump_type = base::MessagePumpType::IO;
+    CHECK(thread_.StartWithOptions(std::move(options)));
+  }
+
+  bool Post(base::OnceClosure callback) {
+    return thread_.task_runner()->PostTask(FROM_HERE,
+                                           std::move(callback));
+  }
+
+ private:
+  base::Thread thread_;
+};
+
 void RunExternalCallbackAsync(base::OnceClosure callback) {
   if (!callback) {
     return;
   }
-  using CallbackHolder = base::RefCountedData<base::OnceClosure>;
-  auto holder = base::MakeRefCounted<CallbackHolder>(std::move(callback));
-  auto task = base::BindOnce(
-      [](scoped_refptr<CallbackHolder> holder) {
-        std::move(holder->data).Run();
-      },
-      holder);
-  if (!base::ThreadPool::PostTask(
-          FROM_HERE,
-          {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
-           base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
-          std::move(task))) {
-    // Only reached while Chromium's ThreadPool is shutting down. Preserve
-    // exactly-once delivery when no task runner is left.
-    if (holder->data) {
-      std::move(holder->data).Run();
-    }
+  static base::NoDestructor<ExternalCallbackRunner> runner;
+  if (!runner->Post(std::move(callback))) {
+    // The runner thread is immortal and never stopped; a false return can only
+    // happen during process teardown. Never fall back to running the external
+    // callback synchronously: that would reintroduce re-entrant shutdown.
+    LOG(WARNING) << "External callback runner is not accepting tasks";
   }
 }
 
 }  // namespace
+
+void PostCustomDialerCallback(base::OnceClosure callback) {
+  RunExternalCallbackAsync(std::move(callback));
+}
 
 class CustomClientSocketFactory::DialQueue
     : public base::RefCountedThreadSafe<DialQueue> {
@@ -102,6 +120,10 @@ class CustomClientSocketFactory::DialQueue
     kQueueFull,
     kPostFailed,
   };
+  enum class TaskClass {
+    kNormal,
+    kDnsReserved,
+  };
 
   DialQueue() = default;
   DialQueue(const DialQueue&) = delete;
@@ -111,10 +133,20 @@ class CustomClientSocketFactory::DialQueue
     return next_id_.fetch_add(1, std::memory_order_relaxed);
   }
 
-  PostResult Post(uint64_t id, base::OnceClosure task, bool limited) {
+  PostResult Post(uint64_t id, base::OnceClosure task, TaskClass task_class) {
+    const bool dns_reserved = task_class == TaskClass::kDnsReserved;
     {
       base::AutoLock lock(lock_);
-      if (limited) {
+      if (dns_reserved) {
+        if (dns_workers_ == kMaxConcurrentDnsDials) {
+          if (dns_tasks_.size() >= kMaxQueuedDnsDials) {
+            return PostResult::kQueueFull;
+          }
+          dns_tasks_.push_back(QueuedTask{id, std::move(task)});
+          return PostResult::kQueued;
+        }
+        ++dns_workers_;
+      } else {
         if (limited_workers_ == kMaxConcurrentDials) {
           if (tasks_.size() >= kMaxQueuedDials) {
             return PostResult::kQueueFull;
@@ -131,9 +163,9 @@ class CustomClientSocketFactory::DialQueue
             {base::MayBlock(), base::TaskPriority::USER_BLOCKING,
              base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
             base::BindOnce(&DialQueue::Run, base::WrapRefCounted(this),
-                           std::move(task), limited))) {
+                           std::move(task), task_class))) {
       base::AutoLock lock(lock_);
-      FinishWorkerLocked(limited);
+      FinishWorkerLocked(task_class);
       return PostResult::kPostFailed;
     }
     return PostResult::kPosted;
@@ -143,17 +175,20 @@ class CustomClientSocketFactory::DialQueue
   // removed. A task that a worker already popped cannot be cancelled here.
   bool Cancel(uint64_t id) {
     base::AutoLock lock(lock_);
-    for (auto it = tasks_.begin(); it != tasks_.end(); ++it) {
-      if (it->id == id) {
-        tasks_.erase(it);
-        return true;
+    for (std::deque<QueuedTask>* queue : {&tasks_, &dns_tasks_}) {
+      for (auto it = queue->begin(); it != queue->end(); ++it) {
+        if (it->id == id) {
+          queue->erase(it);
+          return true;
+        }
       }
     }
     return false;
   }
 
-  // Testing helper only. Do not call from a destructor or from the network
-  // thread: an in-flight dialer callback is allowed to block indefinitely.
+  // Legacy compatibility only: the factory destructor calls this when the
+  // embedder did not install a dialer-idle callback (old blocking contract).
+  // It must not be called from idle-callback mode: a callback may block.
   void WaitForIdle() {
     base::AutoLock lock(lock_);
     while (workers_ != 0) {
@@ -167,27 +202,37 @@ class CustomClientSocketFactory::DialQueue
 
   static constexpr size_t kMaxConcurrentDials = 16;
   static constexpr size_t kMaxQueuedDials = 64;
+  // Production DNS sockets use loopback:53 and must make progress even when
+  // the normal dial budget is fully saturated. They get a separate bounded
+  // budget so they never queue behind normal dials and cannot be unbounded.
+  static constexpr size_t kMaxConcurrentDnsDials = 16;
+  static constexpr size_t kMaxQueuedDnsDials = 64;
 
   struct QueuedTask {
     uint64_t id;
     base::OnceClosure task;
   };
 
-  void Run(base::OnceClosure task, bool limited) {
+  void Run(base::OnceClosure task, TaskClass task_class) {
+    const bool dns_reserved = task_class == TaskClass::kDnsReserved;
     while (true) {
       std::move(task).Run();
       base::AutoLock lock(lock_);
-      if (!limited || tasks_.empty()) {
-        FinishWorkerLocked(limited);
+      std::deque<QueuedTask>* queue = dns_reserved ? &dns_tasks_ : &tasks_;
+      if (queue->empty()) {
+        FinishWorkerLocked(task_class);
         return;
       }
-      task = std::move(tasks_.front().task);
-      tasks_.pop_front();
+      task = std::move(queue->front().task);
+      queue->pop_front();
     }
   }
 
-  void FinishWorkerLocked(bool limited) EXCLUSIVE_LOCKS_REQUIRED(lock_) {
-    if (limited) {
+  void FinishWorkerLocked(TaskClass task_class)
+      EXCLUSIVE_LOCKS_REQUIRED(lock_) {
+    if (task_class == TaskClass::kDnsReserved) {
+      --dns_workers_;
+    } else {
       --limited_workers_;
     }
     if (--workers_ == 0) {
@@ -199,8 +244,10 @@ class CustomClientSocketFactory::DialQueue
   base::ConditionVariable idle_{&lock_};
   size_t workers_ GUARDED_BY(lock_) = 0;
   size_t limited_workers_ GUARDED_BY(lock_) = 0;
+  size_t dns_workers_ GUARDED_BY(lock_) = 0;
   std::atomic<uint64_t> next_id_{1};
   std::deque<QueuedTask> tasks_ GUARDED_BY(lock_);
+  std::deque<QueuedTask> dns_tasks_ GUARDED_BY(lock_);
 };
 
 // Owned by the factory and every PendingDial. The last reference is dropped
@@ -299,10 +346,14 @@ class PendingDial : public base::RefCountedThreadSafe<PendingDial> {
         base::SequencedTaskRunner::GetCurrentDefault();
     pending_dial->reply_ = std::move(reply);
 
+    const bool is_dns_reserved =
+        address.address().IsLoopback() && address.port() == 53;
     const CustomClientSocketFactory::DialQueue::PostResult post_result =
         pending_dial->dial_queue_->Post(
             pending_dial->id_, base::BindOnce(&PendingDial::Run, pending_dial),
-            !address.address().IsLoopback() || address.port() != 53);
+            is_dns_reserved
+                ? CustomClientSocketFactory::DialQueue::TaskClass::kDnsReserved
+                : CustomClientSocketFactory::DialQueue::TaskClass::kNormal);
     if (post_result ==
             CustomClientSocketFactory::DialQueue::PostResult::kQueueFull ||
         post_result ==
@@ -1261,6 +1312,7 @@ CustomClientSocketFactory::CustomClientSocketFactory(
     : tcp_dialer_(std::move(tcp_dialer)),
       udp_dialer_(std::move(udp_dialer)),
       dial_queue_(base::MakeRefCounted<DialQueue>()),
+      wait_for_idle_on_destroy_(dialer_idle.is_null()),
       dialer_lifetime_(
           base::MakeRefCounted<DialerLifetime>(std::move(dialer_idle))) {
   DCHECK(tcp_dialer_ || udp_dialer_);
@@ -1270,11 +1322,17 @@ CustomClientSocketFactory::~CustomClientSocketFactory() {
   while (!pending_connects_.empty()) {
     (*pending_connects_.begin())->CancelPendingConnect();
   }
-  // Do not wait for dial workers here. Custom dialer callbacks are allowed to
-  // block, are not cancellable, and may finish after this factory (and its
-  // URLRequestContext) is gone. CancelPendingConnect() abandoned every
-  // socket and dequeued its pending task; PendingDial/DialQueue are refcounted
-  // and only touch their own state and the socket WeakPtr after this point.
+  // In idle-callback mode do not wait for dial workers here. Custom dialer
+  // callbacks are allowed to block, are not cancellable, and may finish after
+  // this factory (and its URLRequestContext) is gone. CancelPendingConnect()
+  // abandoned every socket and dequeued its pending task; PendingDial and
+  // DialQueue are refcounted and only touch their own state and the socket
+  // WeakPtr after this point. The dialer-idle callback is the safe release
+  // point for the C context. Callers that did not install that callback keep
+  // the legacy contract and wait for every worker callback to return here.
+  if (wait_for_idle_on_destroy_) {
+    dial_queue_->WaitForIdle();
+  }
 }
 
 void CustomClientSocketFactory::AddPendingConnect(
