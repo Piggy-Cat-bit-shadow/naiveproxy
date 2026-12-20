@@ -65,6 +65,10 @@ class Cronet_EngineImpl : public Cronet_Engine {
   void SetDialer(intptr_t (*dialer)(void*, const char*, uint16_t),
                  void* context);
 
+  // Set the callback that fires once all custom-dialer callbacks that could
+  // still be dispatched have returned. Must be called before StartWithParams.
+  void SetDialerIdleCallback(void (*callback)(void*), void* context);
+
   // Set custom dialer for UDP sockets. Must be called before StartWithParams.
   void SetUdpDialer(intptr_t (*dialer)(void*,
                                        const char*,
@@ -137,6 +141,10 @@ class Cronet_EngineImpl : public Cronet_Engine {
                           uint64_t*) = nullptr;
   void* udp_dialer_context_ = nullptr;
   void (*udp_socket_close_)(uint64_t) = nullptr;
+
+  // Dialer-idle callback. Only valid until StartWithParams.
+  void (*dialer_idle_)(void*) = nullptr;
+  void* dialer_idle_context_ = nullptr;
 
   // Stores registered RequestFinishedInfoListeners with their associated
   // Executors.

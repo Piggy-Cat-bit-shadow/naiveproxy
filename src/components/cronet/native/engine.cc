@@ -323,6 +323,14 @@ Cronet_RESULT Cronet_EngineImpl::StartWithParams(
     udp_socket_close_ = nullptr;
   }
 
+  // Set the dialer-idle callback if provided.
+  if (dialer_idle_) {
+    config->dialer_idle = dialer_idle_;
+    config->dialer_idle_context = dialer_idle_context_;
+    dialer_idle_ = nullptr;
+    dialer_idle_context_ = nullptr;
+  }
+
   for (const auto& public_key_pins : params->public_key_pins) {
     auto pkp = std::make_unique<URLRequestContextConfig::Pkp>(
         public_key_pins.host, public_key_pins.include_subdomains,
@@ -550,6 +558,13 @@ void Cronet_EngineImpl::SetUdpDialer(intptr_t (*dialer)(void*,
   udp_socket_close_ = on_close;
 }
 
+void Cronet_EngineImpl::SetDialerIdleCallback(void (*callback)(void*),
+                                              void* context) {
+  CHECK(!context_);
+  dialer_idle_ = callback;
+  dialer_idle_context_ = context;
+}
+
 void Cronet_EngineImpl::CloseAllConnections() {
   base::WaitableEvent done;
   {  // Keep `context_` alive until the close task has been queued.
@@ -617,6 +632,15 @@ CRONET_EXPORT void Cronet_Engine_SetUdpDialer(
   cronet::Cronet_EngineImpl* engine_impl =
       static_cast<cronet::Cronet_EngineImpl*>(engine);
   engine_impl->SetUdpDialer(dialer, context, on_close);
+}
+
+CRONET_EXPORT void Cronet_Engine_SetDialerIdleCallback(
+    Cronet_EnginePtr engine,
+    Cronet_DialerIdleFunc callback,
+    void* context) {
+  cronet::Cronet_EngineImpl* engine_impl =
+      static_cast<cronet::Cronet_EngineImpl*>(engine);
+  engine_impl->SetDialerIdleCallback(callback, context);
 }
 
 namespace {

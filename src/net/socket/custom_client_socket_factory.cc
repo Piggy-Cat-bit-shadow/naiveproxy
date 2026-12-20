@@ -61,6 +61,38 @@
 
 namespace net {
 
+namespace {
+
+// User notifications (UDP on_close and the dialer-idle callback) must never
+// run synchronously inside a Chromium destructor, under a lock, or on the
+// network thread: they are externally supplied callbacks and may block or
+// re-enter the engine. Dispatch them to a blocking worker instead.
+void RunExternalCallbackAsync(base::OnceClosure callback) {
+  if (!callback) {
+    return;
+  }
+  using CallbackHolder = base::RefCountedData<base::OnceClosure>;
+  auto holder = base::MakeRefCounted<CallbackHolder>(std::move(callback));
+  auto task = base::BindOnce(
+      [](scoped_refptr<CallbackHolder> holder) {
+        std::move(holder->data).Run();
+      },
+      holder);
+  if (!base::ThreadPool::PostTask(
+          FROM_HERE,
+          {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+           base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+          std::move(task))) {
+    // Only reached while Chromium's ThreadPool is shutting down. Preserve
+    // exactly-once delivery when no task runner is left.
+    if (holder->data) {
+      std::move(holder->data).Run();
+    }
+  }
+}
+
+}  // namespace
+
 class CustomClientSocketFactory::DialQueue
     : public base::RefCountedThreadSafe<DialQueue> {
  public:
@@ -171,6 +203,27 @@ class CustomClientSocketFactory::DialQueue
   std::deque<QueuedTask> tasks_ GUARDED_BY(lock_);
 };
 
+// Owned by the factory and every PendingDial. The last reference is dropped
+// only after all dialer callbacks that could still be dispatched have
+// returned. This is the point at which a C embedder may release the dialer
+// context it passed to SetDialer/SetUdpDialer.
+class CustomClientSocketFactory::DialerLifetime
+    : public base::RefCountedThreadSafe<DialerLifetime> {
+ public:
+  explicit DialerLifetime(base::OnceClosure on_idle)
+      : on_idle_(std::move(on_idle)) {}
+
+ private:
+  friend class base::RefCountedThreadSafe<DialerLifetime>;
+  ~DialerLifetime() {
+    if (on_idle_) {
+      RunExternalCallbackAsync(std::move(on_idle_));
+    }
+  }
+
+  base::OnceClosure on_idle_;
+};
+
 namespace {
 
 // INET6_ADDRSTRLEN is 46 which is enough for any IPv4 or IPv6 address string.
@@ -216,7 +269,7 @@ class DialResult {
       socket = kInvalidSocket;
     }
     if (on_close) {
-      std::move(on_close).Run();
+      RunExternalCallbackAsync(std::move(on_close));
     }
   }
 
@@ -233,11 +286,13 @@ class PendingDial : public base::RefCountedThreadSafe<PendingDial> {
 
   static scoped_refptr<PendingDial> Start(
       scoped_refptr<CustomClientSocketFactory::DialQueue> dial_queue,
+      scoped_refptr<CustomClientSocketFactory::DialerLifetime> dialer_lifetime,
       const IPEndPoint& address,
       DialCallback dial,
       base::OnceClosure reply) {
     auto pending_dial = base::MakeRefCounted<PendingDial>();
     pending_dial->dial_queue_ = std::move(dial_queue);
+    pending_dial->dialer_lifetime_ = std::move(dialer_lifetime);
     pending_dial->id_ = pending_dial->dial_queue_->NextId();
     pending_dial->dial_ = std::move(dial);
     pending_dial->reply_task_runner_ =
@@ -313,6 +368,10 @@ class PendingDial : public base::RefCountedThreadSafe<PendingDial> {
       if (abandoned_) {
         return;
       }
+      // The worker now owns the dial callback. `dialer_lifetime_` is retained
+      // until this PendingDial is destroyed (after the callback returns), so
+      // the C context cannot be safely released before the dialer-idle
+      // callback, even though factory/Engine destruction may return first.
       dial = std::move(dial_);
     }
     DialResult result;
@@ -336,6 +395,7 @@ class PendingDial : public base::RefCountedThreadSafe<PendingDial> {
   }
 
   scoped_refptr<CustomClientSocketFactory::DialQueue> dial_queue_;
+  scoped_refptr<CustomClientSocketFactory::DialerLifetime> dialer_lifetime_;
   uint64_t id_ = 0;
   DialCallback dial_;
   scoped_refptr<base::SequencedTaskRunner> reply_task_runner_;
@@ -381,11 +441,13 @@ class ConnectedDatagramClientSocket
       CustomClientSocketFactory::UdpDialerCallback dialer,
       base::WeakPtr<CustomClientSocketFactory> factory,
       scoped_refptr<CustomClientSocketFactory::DialQueue> dial_queue,
+      scoped_refptr<CustomClientSocketFactory::DialerLifetime> dialer_lifetime,
       net::NetLog* net_log,
       const NetLogSource& source)
       : dialer_(std::move(dialer)),
         factory_(std::move(factory)),
         dial_queue_(std::move(dial_queue)),
+        dialer_lifetime_(std::move(dialer_lifetime)),
         net_log_(NetLogWithSource::Make(net_log, NetLogSourceType::UDP_SOCKET)),
         read_length_buffer_(base::MakeRefCounted<IOBufferWithSize>(2)),
         write_length_buffer_(base::MakeRefCounted<IOBufferWithSize>(2)) {
@@ -489,7 +551,7 @@ class ConnectedDatagramClientSocket
     connected_ = false;
     socket_.reset();
     if (on_close_) {
-      std::move(on_close_).Run();
+      RunExternalCallbackAsync(std::move(on_close_));
     }
   }
 
@@ -568,7 +630,8 @@ class ConnectedDatagramClientSocket
     }
     connect_callback_ = std::move(callback);
     pending_dial_ = PendingDial::Start(
-        dial_queue_, address, base::BindOnce(&DialUDP, dialer_, address),
+        dial_queue_, dialer_lifetime_, address,
+        base::BindOnce(&DialUDP, dialer_, address),
         base::BindOnce(&ConnectedDatagramClientSocket::OnDialComplete,
                        weak_factory_.GetWeakPtr(), address));
     if (factory_) {
@@ -914,6 +977,7 @@ class ConnectedDatagramClientSocket
   CustomClientSocketFactory::UdpDialerCallback dialer_;
   base::WeakPtr<CustomClientSocketFactory> factory_;
   scoped_refptr<CustomClientSocketFactory::DialQueue> dial_queue_;
+  scoped_refptr<CustomClientSocketFactory::DialerLifetime> dialer_lifetime_;
   scoped_refptr<PendingDial> pending_dial_;
   CompletionOnceCallback connect_callback_;
   base::OnceClosure on_close_;
@@ -961,6 +1025,7 @@ class CustomTransportClientSocket
       CustomClientSocketFactory::DialerCallback dialer,
       base::WeakPtr<CustomClientSocketFactory> factory,
       scoped_refptr<CustomClientSocketFactory::DialQueue> dial_queue,
+      scoped_refptr<CustomClientSocketFactory::DialerLifetime> dialer_lifetime,
       const AddressList& addresses,
       std::unique_ptr<SocketPerformanceWatcher> socket_performance_watcher,
       class NetLog* net_log,
@@ -968,6 +1033,7 @@ class CustomTransportClientSocket
       : dialer_(std::move(dialer)),
         factory_(std::move(factory)),
         dial_queue_(std::move(dial_queue)),
+        dialer_lifetime_(std::move(dialer_lifetime)),
         addresses_(addresses),
         net_log_(net_log),
         source_(source),
@@ -1128,7 +1194,8 @@ class CustomTransportClientSocket
   void DialCurrentAddress() {
     const IPEndPoint& address = addresses_[address_index_];
     pending_dial_ = PendingDial::Start(
-        dial_queue_, address, base::BindOnce(&DialTCP, dialer_, address),
+        dial_queue_, dialer_lifetime_, address,
+        base::BindOnce(&DialTCP, dialer_, address),
         base::BindOnce(&CustomTransportClientSocket::OnDialComplete,
                        weak_factory_.GetWeakPtr()));
   }
@@ -1170,6 +1237,8 @@ class CustomTransportClientSocket
   const CustomClientSocketFactory::DialerCallback dialer_;
   const base::WeakPtr<CustomClientSocketFactory> factory_;
   const scoped_refptr<CustomClientSocketFactory::DialQueue> dial_queue_;
+  const scoped_refptr<CustomClientSocketFactory::DialerLifetime>
+      dialer_lifetime_;
   const AddressList addresses_;
   const raw_ptr<class NetLog> net_log_;
   const NetLogSource source_;
@@ -1187,10 +1256,13 @@ class CustomTransportClientSocket
 
 CustomClientSocketFactory::CustomClientSocketFactory(
     DialerCallback tcp_dialer,
-    UdpDialerCallback udp_dialer)
+    UdpDialerCallback udp_dialer,
+    base::OnceClosure dialer_idle)
     : tcp_dialer_(std::move(tcp_dialer)),
       udp_dialer_(std::move(udp_dialer)),
-      dial_queue_(base::MakeRefCounted<DialQueue>()) {
+      dial_queue_(base::MakeRefCounted<DialQueue>()),
+      dialer_lifetime_(
+          base::MakeRefCounted<DialerLifetime>(std::move(dialer_idle))) {
   DCHECK(tcp_dialer_ || udp_dialer_);
 }
 
@@ -1223,7 +1295,8 @@ CustomClientSocketFactory::CreateDatagramClientSocket(
     const NetLogSource& source) {
   if (udp_dialer_) {
     return std::make_unique<ConnectedDatagramClientSocket>(
-        udp_dialer_, weak_factory_.GetWeakPtr(), dial_queue_, net_log, source);
+        udp_dialer_, weak_factory_.GetWeakPtr(), dial_queue_, dialer_lifetime_,
+        net_log, source);
   }
   return ClientSocketFactory::GetDefaultFactory()->CreateDatagramClientSocket(
       bind_type, target_network, net_log, source);
@@ -1245,8 +1318,8 @@ CustomClientSocketFactory::CreateTransportClientSocket(
   }
 
   return std::make_unique<CustomTransportClientSocket>(
-      tcp_dialer_, weak_factory_.GetWeakPtr(), dial_queue_, addresses,
-      std::move(socket_performance_watcher), net_log, source);
+      tcp_dialer_, weak_factory_.GetWeakPtr(), dial_queue_, dialer_lifetime_,
+      addresses, std::move(socket_performance_watcher), net_log, source);
 }
 
 std::unique_ptr<SSLClientSocket>

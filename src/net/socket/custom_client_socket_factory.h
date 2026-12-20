@@ -62,11 +62,15 @@ class NET_EXPORT CustomClientSocketFactory : public ClientSocketFactory {
   };
 
   class DialQueue;
+  class DialerLifetime;
 
   CustomClientSocketFactory(DialerCallback tcp_dialer,
-                            UdpDialerCallback udp_dialer);
+                            UdpDialerCallback udp_dialer,
+                            base::OnceClosure dialer_idle = base::OnceClosure());
   // Cancels queued dials and abandons in-flight ones without waiting for a
   // custom dialer callback (which may block). A late result is released.
+  // dialer_idle runs once all dialer callbacks that may still be dispatched
+  // have returned (and no queued dial remains).
   ~CustomClientSocketFactory() override;
 
   CustomClientSocketFactory(const CustomClientSocketFactory&) = delete;
@@ -101,6 +105,7 @@ class NET_EXPORT CustomClientSocketFactory : public ClientSocketFactory {
   DialerCallback tcp_dialer_;
   UdpDialerCallback udp_dialer_;
   scoped_refptr<DialQueue> dial_queue_;
+  scoped_refptr<DialerLifetime> dialer_lifetime_;
   std::set<raw_ptr<PendingConnect>> pending_connects_;
 
   base::WeakPtrFactory<CustomClientSocketFactory> weak_factory_{this};

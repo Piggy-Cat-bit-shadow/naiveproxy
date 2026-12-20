@@ -194,6 +194,8 @@ struct URLRequestContextConfig {
   //   - On failure: negative net error code
   intptr_t (*dialer)(void*, const char*, uint16_t) = nullptr;
   void* dialer_context = nullptr;
+  void (*dialer_idle)(void*) = nullptr;
+  void* dialer_idle_context = nullptr;
 
   // Custom UDP dialer callback. When set, this callback will be used to
   // create UDP sockets instead of the default socket API.

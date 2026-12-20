@@ -52,8 +52,12 @@ CRONET_EXPORT void* Cronet_CreateCertVerifierWithRootCerts(
 // Shutdown does not wait for a blocked callback: an already invoked callback
 // may still be running when Cronet_Engine_Shutdown()/Destroy() returns, and a
 // late result is discarded (its fd is closed) without calling the socket
-// callback. Queued dials that never started are cancelled. |context| must stay
-// valid until every callback that was already invoked has returned.
+// callback. Queued dials that never started are cancelled. Do NOT release
+// |context| merely because Shutdown/Destroy returned: a worker that already
+// claimed a dial may enter this callback after Shutdown returns. Call
+// Cronet_Engine_SetDialerIdleCallback before StartWithParams and release
+// |context| only when that idle callback fires (no dialer callback can be
+// invoked afterwards).
 // Common error codes:
 //   -102: ERR_CONNECTION_REFUSED
 //   -104: ERR_CONNECTION_FAILED
@@ -74,6 +78,23 @@ CRONET_EXPORT void Cronet_Engine_SetDialer(Cronet_EnginePtr engine,
                                            Cronet_DialerFunc dialer,
                                            void* context);
 
+// Dialer-idle callback type. |user_data| is the pointer passed to
+// Cronet_Engine_SetDialerIdleCallback.
+typedef void (*Cronet_DialerIdleFunc)(void* user_data);
+
+// Registers the single callback that fires after every dialer callback that
+// could still be dispatched has returned. It runs asynchronously on a blocking
+// worker (never inside Shutdown/Destroy/Abandon) and only after all pending
+// dials and queued dial tasks belonging to this engine are gone; after it
+// fires, no further Cronet_DialerFunc/Cronet_UdpDialerFunc callback will be
+// invoked. This is the point at which |user_data| and the dialer |context| may
+// be released. Must be called before StartWithParams. If no custom dialer was
+// installed the callback is not invoked.
+CRONET_EXPORT void Cronet_Engine_SetDialerIdleCallback(
+    Cronet_EnginePtr engine,
+    Cronet_DialerIdleFunc callback,
+    void* user_data);
+
 // UDP Dialer callback type for custom UDP socket creation.
 // context: User-provided context pointer passed to Cronet_Engine_SetUdpDialer.
 // address: IP address string (e.g. "1.2.3.4" or "::1").
@@ -88,8 +109,11 @@ CRONET_EXPORT void Cronet_Engine_SetDialer(Cronet_EnginePtr engine,
 // block. A socket returned after the request was abandoned is closed and its
 // on_close is notified.
 // As with Cronet_DialerFunc, shutdown does not wait for a blocked callback;
-// |context| must stay valid until every invoked callback has returned, and
-// late results are discarded after their fd/on_close are released.
+// |context| must stay valid until Cronet_Engine_SetDialerIdleCallback fires,
+// and late results are discarded after their fd/on_close are released.
+// on_close is called asynchronously on a blocking thread-pool worker (never
+// synchronously inside Close/Abandon/Shutdown), exactly once, and may run after
+// Shutdown/Destroy returned.
 // The returned socket can be:
 //   - AF_INET/AF_INET6 SOCK_DGRAM: Standard UDP socket
 //   - AF_UNIX SOCK_DGRAM: Unix domain datagram socket (Unix/macOS/Linux)

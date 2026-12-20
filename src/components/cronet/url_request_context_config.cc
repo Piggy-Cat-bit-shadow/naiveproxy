@@ -1127,6 +1127,7 @@ void URLRequestContextConfig::ConfigureURLRequestContextBuilder(
       bound_network == net::handles::kInvalidNetworkHandle) {
     net::CustomClientSocketFactory::DialerCallback tcp_dialer_callback;
     net::CustomClientSocketFactory::UdpDialerCallback udp_dialer_callback;
+    base::OnceClosure dialer_idle_callback;
 
     if (dialer) {
       auto dialer_copy = dialer;
@@ -1161,8 +1162,17 @@ void URLRequestContextConfig::ConfigureURLRequestContextBuilder(
           udp_dialer_copy, udp_context_copy, udp_socket_close);
     }
 
+    if (dialer_idle) {
+      auto idle_copy = dialer_idle;
+      auto* idle_context_copy = dialer_idle_context;
+      dialer_idle_callback = base::BindOnce(
+          [](void (*callback)(void*), void* context) { callback(context); },
+          idle_copy, idle_context_copy);
+    }
+
     auto custom_factory = std::make_unique<net::CustomClientSocketFactory>(
-        std::move(tcp_dialer_callback), std::move(udp_dialer_callback));
+        std::move(tcp_dialer_callback), std::move(udp_dialer_callback),
+        std::move(dialer_idle_callback));
     context_builder->set_client_socket_factory(std::move(custom_factory));
   }
   // TODO(mef): Use |config| to set cookies.
